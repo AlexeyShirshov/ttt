@@ -427,6 +427,8 @@ func RunEventLoop(
 					result.FailureReason = i18n.Text("status.workspaceEditNotApplied")
 				}
 				v.Result <- result
+			case *WorkspaceSymbolsResult:
+				app.applyWorkspaceSymbolsResult(v)
 			case *ReferencesResult:
 				if len(v.Locations) > 0 {
 					app.ShowReferences(v.Locations)
