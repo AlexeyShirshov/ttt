@@ -398,16 +398,7 @@ func RunEventLoop(
 					execRequest = v.Lifecycle
 				}
 			case *LocationResult:
-				if len(v.Locations) > 0 {
-					loc := v.Locations[0]
-					path := URIToPath(loc.URI)
-					if err := app.EditorGroup.OpenFile(path); err != nil {
-						app.StatusWarn(err.Error())
-						break
-					}
-					pos := lsp.PositionToRunes(app.lspLines(path), loc.Range.Start)
-					app.EditorGroup.GoToLineCol(pos.Line+1, pos.Character+1)
-					app.Root.SetFocus(app.EditorGroup)
+				if len(v.Locations) > 0 && app.applyLocationResult(v.Locations[0]) {
 					syncStatus()
 				}
 			case *RenameResult:

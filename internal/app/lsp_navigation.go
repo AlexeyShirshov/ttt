@@ -95,6 +95,23 @@ func (a *App) ShowReferences(locs []lsp.Location) {
 	}
 }
 
+// applyLocationResult jumps to the first location of a completed
+// definition/implementation/type-definition request and records the jump.
+// It reports false when the target file cannot be opened.
+func (a *App) applyLocationResult(loc lsp.Location) bool {
+	before, ok := a.currentNavPosition()
+	path := URIToPath(loc.URI)
+	if err := a.EditorGroup.OpenFile(path); err != nil {
+		a.StatusWarn(err.Error())
+		return false
+	}
+	pos := lsp.PositionToRunes(a.lspLines(path), loc.Range.Start)
+	a.EditorGroup.GoToLineCol(pos.Line+1, pos.Character+1)
+	a.recordNavigationJump(before, ok)
+	a.Root.SetFocus(a.EditorGroup)
+	return true
+}
+
 func (a *App) RequestDefinition(path, lang string, line, col int) {
 	a.requestLocation("textDocument/definition", path, lang, line, col)
 }
