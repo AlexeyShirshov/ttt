@@ -149,6 +149,7 @@ func (m *Manager) AnyNotWarmed() bool {
 type UnwarmedClient struct {
 	Server  string
 	WorkDir string
+	Client  *Client
 }
 
 // UnwarmedClients lists clients whose projects finished loading but
@@ -166,7 +167,7 @@ func (m *Manager) UnwarmedClients() []UnwarmedClient {
 		if i := strings.IndexByte(key, 0); i >= 0 {
 			workDir = key[i+1:]
 		}
-		out = append(out, UnwarmedClient{Server: serverForKey(key), WorkDir: workDir})
+		out = append(out, UnwarmedClient{Server: serverForKey(key), WorkDir: workDir, Client: start.client})
 	}
 	return out
 }

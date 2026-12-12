@@ -677,6 +677,31 @@ func TestWorkspaceSymbolsRequestAndParse(t *testing.T) {
 	}
 }
 
+func TestProjectInitializationFallbackAfterTimeout(t *testing.T) {
+	previous := projectInitializationTimeout
+	projectInitializationTimeout = 20 * time.Millisecond
+	t.Cleanup(func() { projectInitializationTimeout = previous })
+
+	c, _ := pipeClient(t)
+	c.projectInitAwaited.Store(true)
+	if err := c.awaitProjectInitialization(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !c.ProjectInitializationFallback() {
+		t.Fatal("fallback not recorded after the readiness deadline")
+	}
+	if c.ProjectInitializationPending() {
+		t.Fatal("still pending after the fallback")
+	}
+	start := time.Now()
+	if err := c.awaitProjectInitialization(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed >= 20*time.Millisecond {
+		t.Fatalf("second wait took %v, want an immediate fallback return", elapsed)
+	}
+}
+
 func TestProjectInitializationPendingLifecycle(t *testing.T) {
 	c, _ := pipeClient(t)
 	if c.ProjectInitializationPending() {

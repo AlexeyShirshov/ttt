@@ -48,6 +48,7 @@ type Client struct {
 	projectInitDone       chan struct{}
 	projectInitOnce       sync.Once
 	projectInitAwaited    atomic.Bool
+	projectInitFallback   atomic.Bool
 	projectInitWaitLogged atomic.Bool
 	warmed                atomic.Bool
 

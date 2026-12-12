@@ -127,7 +127,8 @@ type App struct {
 	navCancel           context.CancelFunc
 	navPopupGen         uint64
 	navPopupAnsweredGen uint64
-	warmupStarted       map[string]bool
+	warmupStarted       map[*lsp.Client]bool
+	projectLSPCacheMu   sync.Mutex
 	projectLSPCache     map[string]projectLSPSettings
 	// Cached C# workspace anchor for the status segment; recomputed only
 	// when the workspace root set changes.

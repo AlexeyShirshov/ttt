@@ -327,6 +327,20 @@ func TestFindRoslynWorkspaceStopsWhenCanceled(t *testing.T) {
 	}
 }
 
+func TestFindCSharpAnchorFollowsSymlinkedRoot(t *testing.T) {
+	real := resolvedTempDir(t)
+	writeMarkerFile(t, filepath.Join(real, "src", "App.csproj"))
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+
+	anchor, root, ok := FindCSharpAnchor(context.Background(), []string{link})
+	if !ok || anchor != filepath.Join(real, "src", "App.csproj") || root != link {
+		t.Fatalf("anchor = %q root = %q ok = %v, want the nested project under the resolved root, original root retained", anchor, root, ok)
+	}
+}
+
 func TestFindCSharpAnchorPrefersSolutionThenProjectThenSource(t *testing.T) {
 	write := func(root, rel string) {
 		t.Helper()

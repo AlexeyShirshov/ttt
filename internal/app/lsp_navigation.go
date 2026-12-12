@@ -174,21 +174,19 @@ func (a *App) beginWarmup(serverKey, workDir, targetPath string, line, col int) 
 // cold semantic-model build then. Called from the activity tick, which
 // keeps running while any client is unwarmed.
 func (a *App) maybeStartAutoWarmup() {
-	if a.LspManager == nil || a.Root.HasModalOverlay() {
+	if a.LspManager == nil || a.Root.HasModalOverlay() || a.navRequestPending {
 		return
 	}
 	for _, c := range a.LspManager.UnwarmedClients() {
-		if !a.projectAutoWarmupEnabled(c.WorkDir) {
+		if c.Client == nil || !a.projectAutoWarmupEnabled(c.WorkDir) {
 			continue
 		}
-		key := c.Server + "\x00" + c.WorkDir
 		if a.warmupStarted == nil {
-			a.warmupStarted = map[string]bool{}
+			a.warmupStarted = map[*lsp.Client]bool{}
 		}
-		if a.warmupStarted[key] {
+		if a.warmupStarted[c.Client] {
 			continue
 		}
-		a.warmupStarted[key] = true
 		// Prefer the active file (certainly in the workspace); otherwise
 		// the first source file under the root. A generated file outside
 		// the solution would just error on the server.
@@ -204,9 +202,16 @@ func (a *App) maybeStartAutoWarmup() {
 		if target == "" {
 			continue
 		}
-		if line, col, ok := warmupTargetInLines(a.lspLines(target)); ok {
-			a.beginWarmup(c.Server, c.WorkDir, target, line, col)
+		line, col, ok := warmupTargetInLines(a.lspLines(target))
+		if !ok {
+			continue
 		}
+		a.warmupStarted[c.Client] = true
+		a.beginWarmup(c.Server, c.WorkDir, target, line, col)
+		// beginWarmup rides the nav-request machinery, so starting a
+		// second client's warm-up now would cancel this one. Further
+		// clients wait for a later tick.
+		break
 	}
 }
 
@@ -221,6 +226,8 @@ type projectLSPSettings struct {
 // projectLSP returns the cached per-project overrides for a server
 // root, reading <root>/.ttt/settings.json on first use in the session.
 func (a *App) projectLSP(workDir string) projectLSPSettings {
+	a.projectLSPCacheMu.Lock()
+	defer a.projectLSPCacheMu.Unlock()
 	if a.projectLSPCache == nil {
 		a.projectLSPCache = map[string]projectLSPSettings{}
 	}

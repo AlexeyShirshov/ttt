@@ -139,7 +139,7 @@ func (c *Client) Warmed() bool {
 // solution/project is still loading (opened, but the completion signal has
 // not arrived). The status bar uses it to show loading instead of ready.
 func (c *Client) ProjectInitializationPending() bool {
-	if c == nil || !c.projectInitAwaited.Load() {
+	if c == nil || !c.projectInitAwaited.Load() || c.projectInitFallback.Load() {
 		return false
 	}
 	select {
@@ -150,6 +150,14 @@ func (c *Client) ProjectInitializationPending() bool {
 	}
 }
 
+// ProjectInitializationFallback reports whether a client stopped waiting
+// for the completion signal after the readiness deadline and now queries
+// anyway (the server may never send it). Distinct from confirmed
+// readiness: projectInitDone still closes if the signal arrives later.
+func (c *Client) ProjectInitializationFallback() bool {
+	return c != nil && c.projectInitFallback.Load()
+}
+
 // awaitProjectInitialization blocks until Roslyn reports its opened
 // solutions/projects loaded (workspace/projectInitializationComplete).
 // Until then workspace/symbol answers with an empty list rather than an
@@ -157,7 +165,7 @@ func (c *Client) ProjectInitializationPending() bool {
 // timeout proceeds with the query anyway (older servers may never send the
 // notification); context cancellation aborts.
 func (c *Client) awaitProjectInitialization(ctx context.Context) error {
-	if c == nil || !c.projectInitAwaited.Load() {
+	if c == nil || !c.projectInitAwaited.Load() || c.projectInitFallback.Load() {
 		return nil
 	}
 	select {
@@ -181,6 +189,7 @@ func (c *Client) awaitProjectInitialization(ctx context.Context) error {
 		return ctx.Err()
 	case <-timer.C:
 		c.projectInitWaitLogged.Store(false)
+		c.projectInitFallback.Store(true)
 		c.log("info", "timed out waiting for Roslyn project initialization; querying anyway")
 		return nil
 	}
@@ -195,33 +204,40 @@ func FindCSharpAnchor(ctx context.Context, roots []string) (anchor, root string,
 		if r == "" {
 			continue
 		}
-		if solution, err := solutionAtOrAbove(ctx, r); err == nil && solution != "" {
+		// WalkDir does not descend into a symlinked root; search the
+		// resolved tree but keep the original root for server
+		// selection and per-root settings.
+		searchRoot := r
+		if resolved, err := filepath.EvalSymlinks(r); err == nil {
+			searchRoot = resolved
+		}
+		if solution, err := solutionAtOrAbove(ctx, searchRoot); err == nil && solution != "" {
 			return solution, r, true
 		}
-		if found := directProjectFiles(r, isSolutionFile); len(found) > 0 {
+		if found := directProjectFiles(searchRoot, isSolutionFile); len(found) > 0 {
 			return found[0], r, true
 		}
-		if found := directProjectFiles(r, isProjectFile); len(found) > 0 {
+		if found := directProjectFiles(searchRoot, isProjectFile); len(found) > 0 {
 			return found[0], r, true
 		}
-		if found := directProjectFiles(r, isCSharpFile); len(found) > 0 {
+		if found := directProjectFiles(searchRoot, isCSharpFile); len(found) > 0 {
 			return found[0], r, true
 		}
-		solutions, err := findProjectFiles(ctx, r, isSolutionFile, 1)
+		solutions, err := findProjectFiles(ctx, searchRoot, isSolutionFile, 1)
 		if err != nil {
 			return "", "", false
 		}
 		if len(solutions) > 0 {
 			return solutions[0], r, true
 		}
-		projects, err := findProjectFiles(ctx, r, isProjectFile, 1)
+		projects, err := findProjectFiles(ctx, searchRoot, isProjectFile, 1)
 		if err != nil {
 			return "", "", false
 		}
 		if len(projects) > 0 {
 			return projects[0], r, true
 		}
-		files, err := findProjectFiles(ctx, r, isCSharpFile, 1)
+		files, err := findProjectFiles(ctx, searchRoot, isCSharpFile, 1)
 		if err != nil {
 			return "", "", false
 		}
