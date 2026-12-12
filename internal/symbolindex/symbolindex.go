@@ -62,7 +62,7 @@ type Store struct {
 	Files   map[string]*fileEntry `json:"files"`
 }
 
-const storeVersion = 2
+const storeVersion = 3
 
 func NewStore() *Store {
 	return &Store{Version: storeVersion, Files: make(map[string]*fileEntry)}

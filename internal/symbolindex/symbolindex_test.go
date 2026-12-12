@@ -93,6 +93,56 @@ func TestExtractCSharpDeclarations(t *testing.T) {
 	}
 }
 
+// Record columns are UTF-16 code units (the LSP convention): after a
+// comment containing an astral-plane emoji, Widget starts at UTF-16
+// column 13 (the emoji counts twice), not rune column 12.
+func TestExtractExactSpanAfterNonASCIIComment(t *testing.T) {
+	records := ExtractCSharp("W.cs", []byte("/*\U0001F600*/ class Widget {}\n"))
+	if len(records) == 0 || records[0].Name != "Widget" {
+		t.Fatalf("records = %+v, want Widget first", records)
+	}
+	rec := records[0]
+	if rec.Line != 0 || rec.Col != 13 || rec.EndLine != 0 || rec.EndCol != 19 {
+		t.Fatalf("Widget span = line %d col %d-%d, want 0:13-19 (UTF-16)", rec.Line, rec.Col, rec.EndCol)
+	}
+}
+
+func TestExtractCtorInitializerAndAttributedEnumMembers(t *testing.T) {
+	src := `
+namespace N;
+public class Parent { }
+public class Child : Parent {
+	public Child() : base() { }
+}
+public enum Mode { [Obsolete] Off, On }
+`
+	records := ExtractCSharp("W.cs", []byte(src))
+	kinds := map[string]int{}
+	for _, r := range records {
+		kinds[r.Name] = r.Kind
+	}
+	if kinds["Child"] == 0 {
+		t.Fatal("Child class missing")
+	}
+	// The constructor is recorded exactly once, as a constructor, and
+	// the base(...) initializer is not indexed as a method.
+	ctors, baseCalls := 0, 0
+	for _, r := range records {
+		if r.Name == "Child" && r.Kind == KindConstructor {
+			ctors++
+		}
+		if r.Name == "base" {
+			baseCalls++
+		}
+	}
+	if ctors != 1 || baseCalls != 0 {
+		t.Fatalf("constructor records = %d, base call records = %d, want 1 and 0 (%v)", ctors, baseCalls, kinds)
+	}
+	if kinds["Off"] != KindEnumMember || kinds["On"] != KindEnumMember {
+		t.Fatalf("enum members skipped: Off=%d On=%d, want both KindEnumMember", kinds["Off"], kinds["On"])
+	}
+}
+
 func TestExtractBasesAndImplementations(t *testing.T) {
 	src := `
 namespace N;

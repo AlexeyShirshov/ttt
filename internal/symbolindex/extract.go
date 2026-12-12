@@ -1,6 +1,9 @@
 package symbolindex
 
-import "unicode"
+import (
+	"strings"
+	"unicode"
+)
 
 // ExtractCSharp extracts type and member declarations from C# source with a
 // tolerant token scan: comments and literals are blanked first, then a
@@ -9,6 +12,27 @@ import "unicode"
 // resolution happens (overloads, partials, and preprocessor branches are
 // recorded as written).
 func ExtractCSharp(path string, content []byte) []Record {
+	srcLines := make([][]rune, 0, 16)
+	for _, ln := range strings.Split(string(content), "\n") {
+		srcLines = append(srcLines, []rune(ln))
+	}
+	// toUTF16 converts a rune column in the original source to UTF-16
+	// code units. Tokenizer columns are rune indexes (comment blanking
+	// preserves rune positions); records store UTF-16 so extracted and
+	// server-supplied symbols share one column unit.
+	toUTF16 := func(line, runeCol int) int {
+		if line < 0 || line >= len(srcLines) {
+			return runeCol
+		}
+		rs := srcLines[line]
+		if runeCol > len(rs) {
+			runeCol = len(rs)
+		}
+		if runeCol < 0 {
+			runeCol = 0
+		}
+		return utf16RunesWidth(rs[:runeCol])
+	}
 	toks := tokenize(stripCommentsAndStrings([]rune(string(content))))
 	var records []Record
 	type typeCtx struct {
@@ -69,7 +93,7 @@ func ExtractCSharp(path string, content []byte) []Record {
 	add := func(tok token, name string, kind int, container string) {
 		records = append(records, Record{
 			Name: name, Kind: kind, Container: container, Path: path,
-			Line: tok.line, Col: tok.col, EndLine: tok.line, EndCol: tok.col + len([]rune(name)),
+			Line: tok.line, Col: toUTF16(tok.line, tok.col), EndLine: tok.line, EndCol: toUTF16(tok.line, tok.col+len([]rune(name))),
 		})
 	}
 	memberKind := func(upto, defaultKind int) int {
@@ -90,7 +114,9 @@ func ExtractCSharp(path string, content []byte) []Record {
 	parseBases := func(from int) []string {
 		angle, paren := 0, 0
 		colon := -1
-		for i := from; i < len(toks); i++ {
+		// Bound the lookahead: an incomplete declaration with an
+		// unclosed '<' would otherwise walk to EOF per occurrence.
+		for i := from; i < len(toks) && i-from <= 1024; i++ {
 			switch toks[i].text {
 			case "<":
 				angle++
@@ -134,7 +160,7 @@ func ExtractCSharp(path string, content []byte) []Record {
 				last = ""
 			}
 		}
-		for i := colon + 1; i < len(toks); i++ {
+		for i := colon + 1; i < len(toks) && i-colon <= 2048; i++ {
 			tk := toks[i]
 			if skipParens {
 				switch tk.text {
@@ -254,7 +280,7 @@ func ExtractCSharp(path string, content []byte) []Record {
 		if tok.ident && tok.text == "delegate" && atTypeLevel() {
 			// delegate <return> Name<...>(...); — the name sits before the
 			// parameter list, not right after the keyword.
-			for j := i + 1; j < len(toks) && toks[j].text != ";" && toks[j].text != "{"; j++ {
+			for j := i + 1; j < len(toks) && j <= i+512 && toks[j].text != ";" && toks[j].text != "{"; j++ {
 				if toks[j].text != "(" {
 					continue
 				}
@@ -303,7 +329,7 @@ func ExtractCSharp(path string, content []byte) []Record {
 			if i > 0 {
 				prev = toks[i-1].text
 			}
-			if prev == "{" || prev == "," {
+			if prev == "{" || prev == "," || prev == "]" {
 				add(tok, tok.text, KindEnumMember, containerName())
 				recorded = true
 			}
@@ -427,7 +453,7 @@ func tryMethod(toks []token, i, headerStart int, enclosingType, container string
 	}
 	depth := 0
 	k := i
-	for k < len(toks) {
+	for k < len(toks) && k-i <= 4096 {
 		if toks[k].text == "(" {
 			depth++
 		}
@@ -444,7 +470,11 @@ func tryMethod(toks []token, i, headerStart int, enclosingType, container string
 	}
 	next := toks[k+1]
 	isArrow := next.text == "=>" || (next.text == "=" && k+2 < len(toks) && toks[k+2].text == ">")
-	if next.text == "{" || isArrow || next.text == ";" || (next.ident && next.text == "where") {
+	// A constructor may carry a `: base(...)` / `: this(...)`
+	// initializer; recording it here also suppresses the initializer
+	// call itself being mistaken for a method via the recorded flag.
+	isCtorInitializer := next.text == ":" && name == enclosingType && k+2 < len(toks) && (toks[k+2].text == "base" || toks[k+2].text == "this")
+	if next.text == "{" || isArrow || next.text == ";" || isCtorInitializer || (next.ident && next.text == "where") {
 		if name == enclosingType {
 			add(toks[j], name, KindConstructor)
 		} else {
@@ -458,6 +488,24 @@ type token struct {
 	ident bool
 	line  int
 	col   int
+}
+
+// utf16Width is the number of UTF-16 code units a rune occupies. Record
+// columns are stored in UTF-16 units (the LSP convention) so extracted
+// and server-supplied symbols share one column unit end to end.
+func utf16Width(r rune) int {
+	if r > 0xFFFF {
+		return 2
+	}
+	return 1
+}
+
+func utf16RunesWidth(r []rune) int {
+	w := 0
+	for _, c := range r {
+		w += utf16Width(c)
+	}
+	return w
 }
 
 func tokenize(r []rune) []token {
