@@ -876,6 +876,53 @@ func TestRipgrepPreviewWithoutRipgrep(t *testing.T) {
 	}
 }
 
+func TestWarmupTargetInLines(t *testing.T) {
+	lines := []string{
+		"// objectMentionedInComment();",
+		"public static string Name;",
+		"public object Make() { return new object(); }",
+	}
+	// object wins over string even though string appears first.
+	line, col, ok := warmupTargetInLines(lines)
+	if !ok || line != 2 {
+		t.Fatalf("target = line %d ok=%v, want the object line (2)", line, ok)
+	}
+	if col != 7 { // "public " prefix before object: rune 7 = UTF-16 7 (ASCII)
+		t.Fatalf("col = %d, want 7", col)
+	}
+
+	line, _, ok = warmupTargetInLines([]string{"var s = \"x\";", "string text;"})
+	if !ok || line != 1 {
+		t.Fatalf("string fallback = line %d ok=%v, want line 1", line, ok)
+	}
+	if _, _, ok := warmupTargetInLines([]string{"nothing here"}); ok {
+		t.Fatal("target found in lines without object/string")
+	}
+
+	// Fallback: first capitalized identifier off comment/namespace lines.
+	line, col, ok = warmupTargetInLines([]string{
+		"namespace NextORM.Core;",
+		"/// <see cref=\"Connection\"/>",
+		"using System;",
+		"public interface IDataContext : IQueryExecutor",
+	})
+	if !ok || line != 3 {
+		t.Fatalf("fallback target = line %d ok=%v, want the interface line (3)", line, ok)
+	}
+	if col != len("public interface ") {
+		t.Fatalf("fallback col = %d, want %d", col, len("public interface "))
+	}
+}
+
+// With no C# server resolvable, warm-up warns and starts nothing.
+func TestWarmUpLanguageServerWithoutServer(t *testing.T) {
+	a := prepareListenTestApp(t)
+	a.WarmUpLanguageServer()
+	if a.navRequestPending {
+		t.Fatal("warm-up started without a language server")
+	}
+}
+
 // The status bar shows the in-flight definition request from the press
 // until its result lands; a stale (superseded) result neither jumps nor
 // clears the newer request's indicator.

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -89,6 +91,140 @@ func (a *App) RequestReferences(path, lang string, line, col int) {
 		}
 		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Locations: locs}))
 	}()
+}
+
+var warmupObjectRE = regexp.MustCompile(`\bobject\b`)
+var warmupStringRE = regexp.MustCompile(`\bstring\b`)
+
+// WarmUpLanguageServer forces the server to build its semantic models
+// now instead of on the first implementations/references search: it
+// runs that search for a ubiquitous symbol (`object`, else `string`)
+// in the active C# file (or the workspace anchor's first C# file) and
+// discards the locations. The loading segment shows while it runs; a
+// navigation press supersedes it like any other request.
+func (a *App) WarmUpLanguageServer() {
+	if a.Root.HasModalOverlay() {
+		return
+	}
+	path, lang := a.editorPathLang()
+	var serverKey, workDir, targetPath string
+	if path != "" {
+		if key, _, ok := a.lspResolve(path, lang); ok {
+			serverKey, workDir, targetPath = key, a.lspWorkDirFor(path, lang), path
+		}
+	}
+	if targetPath == "" {
+		anchor, root, found := a.workspaceCSharpAnchor()
+		if !found {
+			a.StatusWarn(i18n.Format("status.languageServerIsNotConfigured", i18n.Args{"lang": "csharp"}))
+			return
+		}
+		seed := anchor
+		if !strings.EqualFold(filepath.Ext(seed), ".cs") {
+			seed = filepath.Join(filepath.Dir(anchor), "anchor.cs")
+		}
+		key, _, resolved := a.lspResolve(seed, "csharp")
+		if !resolved {
+			a.StatusWarn(i18n.Format("status.languageServerIsNotConfigured", i18n.Args{"lang": "csharp"}))
+			return
+		}
+		serverKey, workDir, targetPath = key, root, anchor
+		if !strings.EqualFold(filepath.Ext(targetPath), ".cs") {
+			targetPath = firstCSharpFile(root)
+		}
+		if targetPath == "" {
+			a.StatusWarn(i18n.Format("status.languageServerIsNotConfigured", i18n.Args{"lang": "csharp"}))
+			return
+		}
+	}
+	line, col, ok := warmupTargetInLines(a.lspLines(targetPath))
+	if !ok {
+		a.StatusWarn(i18n.Format("status.languageServerIsNotConfigured", i18n.Args{"lang": "csharp"}))
+		return
+	}
+	gen, ctx := a.beginNavRequest()
+	go func() {
+		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
+		if err != nil {
+			slog.Error("lsp client", "err", err)
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&WarmupResult{Gen: gen, Err: err}))
+			return
+		}
+		_, err = client.ReferencesContext(ctx, FileURI(targetPath), line, col, true)
+		if err != nil && ctx.Err() == nil {
+			slog.Error("lsp warmup", "err", err)
+		}
+		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&WarmupResult{Gen: gen, Err: err}))
+	}()
+}
+
+// warmupTargetInLines finds a ubiquitous symbol to warm the server
+// with: the first `object` (else `string`) whole-word occurrence, else
+// the first capitalized identifier on a non-comment, non-namespace
+// line (typically a type declaration or usage). It returns the 0-based
+// line and UTF-16 column.
+func warmupTargetInLines(lines []string) (int, int, bool) {
+	for _, re := range []*regexp.Regexp{warmupObjectRE, warmupStringRE} {
+		for i, line := range lines {
+			if loc := re.FindStringIndex(line); loc != nil {
+				return i, lsp.RuneToUTF16(line, len([]rune(line[:loc[0]]))), true
+			}
+		}
+	}
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "*") {
+			continue
+		}
+		runes := []rune(line)
+		prev := ""
+		for j := 0; j < len(runes); {
+			r := runes[j]
+			if r != '_' && !unicode.IsLetter(r) {
+				j++
+				continue
+			}
+			start := j
+			for j < len(runes) && (runes[j] == '_' || unicode.IsLetter(runes[j]) || unicode.IsDigit(runes[j])) {
+				j++
+			}
+			word := string(runes[start:j])
+			if word == "namespace" {
+				break
+			}
+			if prev != "using" && unicode.IsUpper(runes[start]) {
+				return i, lsp.RuneToUTF16(line, start), true
+			}
+			prev = word
+		}
+	}
+	return 0, 0, false
+}
+
+// firstCSharpFile returns the first .cs file under root, skipping
+// hidden and build/vendor directories.
+func firstCSharpFile(root string) string {
+	found := ""
+	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if entry.IsDir() {
+			if path != root {
+				name := entry.Name()
+				if strings.HasPrefix(name, ".") || name == "bin" || name == "obj" || name == "node_modules" {
+					return filepath.SkipDir
+				}
+			}
+			return nil
+		}
+		if strings.EqualFold(filepath.Ext(entry.Name()), ".cs") {
+			found = path
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	return found
 }
 
 // localReferenceLocations scans the workspace roots for whole-word

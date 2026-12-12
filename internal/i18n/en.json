@@ -301,6 +301,7 @@
   "command.goToStartOfLine": "Go to Start of Line",
   "command.goToTypeDefinition": "Go to Type Definition",
   "command.goToWorkspaceSymbol": "Go to Workspace Symbol",
+  "command.warmUpLanguageServer": "Warm Up Language Server",
   "command.navigateBack": "Go Back",
   "command.navigateForward": "Go Forward",
   "editor.navDiffTabClosed": "The diff tab for this position is no longer open",

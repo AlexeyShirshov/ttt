@@ -16,6 +16,14 @@ type LocationResult struct {
 	Gen       uint64
 }
 
+// WarmupResult completes a background server warm-up request: it only
+// ends the loading segment (and flips the status segment once the
+// client reports warmed); locations are discarded.
+type WarmupResult struct {
+	Err error
+	Gen uint64
+}
+
 type DiagnosticsResult struct {
 	Server string
 	Path   string
