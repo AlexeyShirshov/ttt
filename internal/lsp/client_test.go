@@ -692,6 +692,49 @@ func TestProjectInitializationPendingLifecycle(t *testing.T) {
 	}
 }
 
+// A point lookup (definition) must not mark the client warmed; a
+// completed references search must.
+func TestClientWarmedAfterSolutionWideQuery(t *testing.T) {
+	c, server := pipeClient(t)
+	if !c.Warmed() {
+		t.Fatal("not warmed before any project was opened (non-Roslyn clients always report warmed)")
+	}
+	c.projectInitAwaited.Store(true)
+	if c.Warmed() {
+		t.Fatal("warmed before any solution-wide query completed")
+	}
+	c.handleNotification("workspace/projectInitializationComplete", nil)
+
+	reply := func(call func() ([]Location, error)) {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			_, err := call()
+			done <- err
+		}()
+		msg, err := server.Receive()
+		if err != nil {
+			t.Fatal(err)
+		}
+		payload := `[{"uri":"file:///A.cs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":1}}}]`
+		if err := server.Send(jsonrpc.Reply{JSONRPC: "2.0", ID: msg.ID, Result: json.RawMessage(payload)}); err != nil {
+			t.Fatal(err)
+		}
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	reply(func() ([]Location, error) { return c.Definition("file:///A.cs", 0, 0) })
+	if c.Warmed() {
+		t.Fatal("definition (point lookup) marked the client warmed")
+	}
+	reply(func() ([]Location, error) { return c.References("file:///A.cs", 0, 0, true) })
+	if !c.Warmed() {
+		t.Fatal("references did not mark the client warmed")
+	}
+}
+
 func TestWorkspaceSymbolsWaitsForProjectInitialization(t *testing.T) {
 	c, server := pipeClient(t)
 	c.workspaceSymbols = true

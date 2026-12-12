@@ -58,8 +58,7 @@ func (a *App) SyncLanguageSegment() {
 			}
 			if serverKey, _, resolved := a.lspResolve(seed, "csharp"); resolved {
 				state, binaryOK := a.lspServerState(serverKey)
-				pending := a.LspManager != nil && a.LspManager.ProjectInitPending(serverKey)
-				icon, iconStyle = lspSegmentDisplay(state, binaryOK, pending, time.Now(), !a.navRequestPending)
+				icon, iconStyle = lspSegmentDisplay(state, binaryOK, a.lspServerBusy(serverKey), time.Now(), !a.navRequestPending)
 			}
 		}
 	}
@@ -79,10 +78,19 @@ func (a *App) lspStatusIcon(filePath, lang string) (string, term.Style) {
 	}
 
 	state, binaryOK := a.lspServerState(serverKey)
-	pending := a.LspManager != nil && a.LspManager.ProjectInitPending(serverKey)
 	// While an F12 request is in flight its own segment carries the
 	// loading text; here the glyph alone avoids showing it twice.
-	return lspSegmentDisplay(state, binaryOK, pending, time.Now(), !a.navRequestPending)
+	return lspSegmentDisplay(state, binaryOK, a.lspServerBusy(serverKey), time.Now(), !a.navRequestPending)
+}
+
+// lspServerBusy reports whether the server is still starting, loading
+// its projects, or ready but not yet warmed by a completed
+// implementations/references search. A finished F12 point lookup does
+// not clear the last state, so the status bar never claims full
+// readiness while the first solution-wide search would still take
+// minutes.
+func (a *App) lspServerBusy(serverKey string) bool {
+	return a.LspManager != nil && (a.LspManager.ProjectInitPending(serverKey) || a.LspManager.ServerNotWarmed(serverKey))
 }
 
 // lspSegmentDisplay renders the status segment for a server state. While
@@ -196,7 +204,7 @@ func (a *App) activityNeeded() bool {
 	if a.LspManager == nil {
 		return false
 	}
-	return a.LspManager.AnyStarting() || a.LspManager.AnyProjectInitPending()
+	return a.LspManager.AnyStarting() || a.LspManager.AnyProjectInitPending() || a.LspManager.AnyNotWarmed()
 }
 
 // syncNavRequestSegment shows the in-flight definition-family request in
