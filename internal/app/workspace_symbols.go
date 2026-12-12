@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/eugenioenko/ttt/internal/config"
 	"github.com/eugenioenko/ttt/internal/i18n"
 	"github.com/eugenioenko/ttt/internal/lsp"
+	"github.com/eugenioenko/ttt/internal/search"
 	"github.com/eugenioenko/ttt/internal/symbolindex"
 	"github.com/eugenioenko/ttt/internal/ui"
 	"github.com/eugenioenko/ttt/internal/widgets"
@@ -131,12 +134,13 @@ func (a *App) startAnchorRefresh(key string, roots []string) {
 }
 
 type workspaceSymbolSearchState struct {
-	palette    *ui.SelectDialogWidget
-	task       *asynctask.Task[WorkspaceSymbolsResult]
-	serverKey  string
-	workDir    string
-	generation uint64
-	shown      []lsp.WorkspaceSymbol
+	palette     *ui.SelectDialogWidget
+	task        *asynctask.Task[WorkspaceSymbolsResult]
+	previewTask *asynctask.Task[[]lsp.WorkspaceSymbol]
+	serverKey   string
+	workDir     string
+	generation  uint64
+	shown       []lsp.WorkspaceSymbol
 	// cacheQuery/cacheSymbols hold the last successful server reply so a
 	// refined query (its prefix extended) can be answered locally at once
 	// while the authoritative server query refreshes in the background.
@@ -327,6 +331,9 @@ func (a *App) dismissWorkspaceSymbolSearch() {
 	if state.task != nil {
 		a.releaseTask(state.task)
 	}
+	if state.previewTask != nil {
+		a.releaseTask(state.previewTask)
+	}
 	// The index scan task is app-owned and deliberately not released here:
 	// closing the dialog must not abort a scan whose result the next
 	// dialog will reuse.
@@ -348,7 +355,11 @@ func (a *App) scheduleWorkspaceSymbolQuery(state *workspaceSymbolSearchState, qu
 	}
 	// Local answers (persistent index, then the last server reply) show
 	// instantly; the server query below still runs and replaces them.
-	a.applyLocalSymbolResults(state, query)
+	// While the index is still building, a ripgrep declaration scan
+	// previews results in the meantime.
+	if !a.applyLocalSymbolResults(state, query) && state.csharp {
+		a.scheduleRipgrepPreview(state, generation, query)
+	}
 	state.palette.SetSymbolsLoading(true)
 	a.updateActivityTick()
 	serverKey, workDir := state.serverKey, state.workDir
@@ -428,6 +439,157 @@ func (a *App) applyLocalSymbolResults(state *workspaceSymbolSearchState, query s
 		}
 	}
 	return false
+}
+
+// scheduleRipgrepPreview scans type declarations with ripgrep for a
+// query the persistent index cannot answer yet (still building). The
+// preview is generation-guarded and yields to index/server results.
+func (a *App) scheduleRipgrepPreview(state *workspaceSymbolSearchState, generation uint64, query string) {
+	if state.previewTask == nil {
+		state.previewTask = NewTask[[]lsp.WorkspaceSymbol](a, asynctask.TaskOptions{})
+	}
+	roots := state.roots
+	state.previewTask.Schedule(func(ctx context.Context) ([]lsp.WorkspaceSymbol, error) {
+		return a.ripgrepDeclarationSymbols(ctx, roots, query), nil
+	}, func(symbols []lsp.WorkspaceSymbol, _ error) {
+		a.applyRipgrepPreview(state, generation, symbols)
+	})
+}
+
+func (a *App) applyRipgrepPreview(state *workspaceSymbolSearchState, generation uint64, symbols []lsp.WorkspaceSymbol) bool {
+	if a.symbolSearch != state || generation != state.generation || a.Root.TopOverlayWidget() != state.palette {
+		return false
+	}
+	if state.index != nil || len(state.palette.Items) > 0 || len(symbols) == 0 {
+		return false
+	}
+	shown := a.validatedWorkspaceSymbols(symbols)
+	if len(shown) == 0 {
+		return false
+	}
+	state.shown = shown
+	state.palette.SetSymbols(a.workspaceSymbolPaletteItemsFromShown(shown))
+	// The server query is still in flight; keep its spinner state.
+	state.palette.SetSymbolsLoading(true)
+	a.updateActivityTick()
+	return true
+}
+
+// ripgrepDeclarationSymbols finds C# type declarations whose name
+// contains the query (case-insensitive), sorted by path and position.
+func (a *App) ripgrepDeclarationSymbols(ctx context.Context, roots []string, query string) []lsp.WorkspaceSymbol {
+	q := strings.TrimSpace(query)
+	if q == "" || len(roots) == 0 {
+		return nil
+	}
+	pattern := `(?i)\b(class|interface|struct|record|enum)\s+\w*` + regexp.QuoteMeta(q)
+	found, err := search.FindAllMatches(ctx, search.Options{
+		CaseSensitive: false,
+		UseRegex:      true,
+		Include:       "*.cs",
+		Query:         pattern,
+	}, roots)
+	if err != nil || len(found) == 0 {
+		return nil
+	}
+	flat := make([]search.Match, 0, len(found))
+	for _, ms := range found {
+		flat = append(flat, ms...)
+	}
+	sort.Slice(flat, func(i, j int) bool {
+		if flat[i].FilePath != flat[j].FilePath {
+			return flat[i].FilePath < flat[j].FilePath
+		}
+		if flat[i].LineNum != flat[j].LineNum {
+			return flat[i].LineNum < flat[j].LineNum
+		}
+		return flat[i].ColStart < flat[j].ColStart
+	})
+	var symbols []lsp.WorkspaceSymbol
+	for _, m := range flat {
+		if len(symbols) >= 250 {
+			break
+		}
+		name, kind, col, ok := declarationNameAt(m.LineText, q)
+		if !ok {
+			continue
+		}
+		symbols = append(symbols, lsp.WorkspaceSymbol{
+			Name: name,
+			Kind: kind,
+			Location: lsp.Location{
+				URI: lsp.FileURI(m.FilePath),
+				Range: lsp.Range{
+					Start: lsp.Position{Line: m.LineNum - 1, Character: lsp.RuneToUTF16(m.LineText, col)},
+					End:   lsp.Position{Line: m.LineNum - 1, Character: lsp.RuneToUTF16(m.LineText, col+len([]rune(name)))},
+				},
+			},
+		})
+	}
+	return symbols
+}
+
+// declarationNameAt finds the type name following a type keyword in a
+// line whose name contains query (case-insensitive), returning the name,
+// its symbol kind, and the name's rune column.
+func declarationNameAt(lineText, query string) (string, lsp.SymbolKind, int, bool) {
+	runes := []rune(lineText)
+	type tok struct {
+		text string
+		col  int
+	}
+	var toks []tok
+	for i := 0; i < len(runes); {
+		r := runes[i]
+		if r == '_' || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r > 127 {
+			j := i
+			for j < len(runes) {
+				c := runes[j]
+				if c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c > 127 {
+					j++
+					continue
+				}
+				break
+			}
+			toks = append(toks, tok{text: string(runes[i:j]), col: i})
+			i = j
+			continue
+		}
+		i++
+	}
+	lowerQuery := strings.ToLower(query)
+	for i, tk := range toks {
+		var kind lsp.SymbolKind
+		switch strings.ToLower(tk.text) {
+		case "class":
+			kind = lsp.SKClass
+		case "interface":
+			kind = lsp.SKInterface
+		case "struct":
+			kind = lsp.SKStruct
+		case "enum":
+			kind = lsp.SKEnum
+		case "record":
+			kind = lsp.SKClass
+		default:
+			continue
+		}
+		j := i + 1
+		if strings.EqualFold(tk.text, "record") && j < len(toks) && (strings.EqualFold(toks[j].text, "struct") || strings.EqualFold(toks[j].text, "class")) {
+			if strings.EqualFold(toks[j].text, "struct") {
+				kind = lsp.SKStruct
+			}
+			j++
+		}
+		if j >= len(toks) {
+			continue
+		}
+		nameTok := toks[j]
+		if strings.Contains(strings.ToLower(nameTok.text), lowerQuery) {
+			return nameTok.text, kind, nameTok.col, true
+		}
+	}
+	return "", 0, 0, false
 }
 
 func workspaceSymbolsFromRecords(records []symbolindex.Record) []lsp.WorkspaceSymbol {
