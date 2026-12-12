@@ -47,6 +47,7 @@ type Client struct {
 	projectInitOnce       sync.Once
 	projectInitAwaited    atomic.Bool
 	projectInitWaitLogged atomic.Bool
+	warmed                atomic.Bool
 
 	hooks ClientHooks
 
@@ -657,6 +658,9 @@ func (c *Client) locationRequest(ctx context.Context, method, uri string, line, 
 		}
 		locs = []Location{single}
 	}
+	if method == "textDocument/implementation" {
+		c.warmed.Store(true)
+	}
 	c.log("info", fmt.Sprintf("%s returned %d locations in %s", method, len(locs), time.Since(start).Round(time.Millisecond)))
 	return locs, nil
 }
@@ -773,12 +777,14 @@ func (c *Client) ReferencesContext(ctx context.Context, uri string, line, col in
 		return nil, err
 	}
 	if isNullResult(result) {
+		c.warmed.Store(true)
 		return nil, nil
 	}
 	var locs []Location
 	if err := json.Unmarshal(result, &locs); err != nil {
 		return nil, fmt.Errorf("parse references result: %w", err)
 	}
+	c.warmed.Store(true)
 	c.log("info", fmt.Sprintf("textDocument/references returned %d locations in %s", len(locs), time.Since(start).Round(time.Millisecond)))
 	return locs, nil
 }

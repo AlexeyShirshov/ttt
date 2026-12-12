@@ -117,6 +117,34 @@ func (m *Manager) ProjectInitPending(server string) bool {
 	return false
 }
 
+// ServerNotWarmed reports whether any root of the server has not yet
+// completed a solution-wide semantic query (see Client.Warmed). Safe to
+// call from the UI.
+func (m *Manager) ServerNotWarmed(server string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	server = strings.ToLower(server)
+	for key, start := range m.servers {
+		if serverForKey(key) == server && start.client != nil && !start.client.Warmed() {
+			return true
+		}
+	}
+	return false
+}
+
+// AnyNotWarmed reports whether any client is ready but not yet warmed
+// (see Client.Warmed). Safe to call from the UI.
+func (m *Manager) AnyNotWarmed() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, start := range m.servers {
+		if start.client != nil && !start.client.Warmed() {
+			return true
+		}
+	}
+	return false
+}
+
 // AnyProjectInitPending reports whether any client's projects are still
 // loading. Safe to call from the UI.
 func (m *Manager) AnyProjectInitPending() bool {

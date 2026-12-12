@@ -121,6 +121,20 @@ func (c *Client) OpenRoslynWorkspace(ctx context.Context, root string) error {
 // can shrink it.
 var projectInitializationTimeout = 3 * time.Minute
 
+// Warmed reports whether a solution-wide semantic query
+// (implementations/references) has completed on this client. Roslyn
+// builds semantic models lazily per project, so until then the first
+// such query can take minutes even though projects report loaded; the
+// status bar keeps showing loading until then, since a finished F12
+// (a point lookup) says nothing about that warmth. Clients that never
+// await project initialization are always warmed.
+func (c *Client) Warmed() bool {
+	if c == nil || !c.projectInitAwaited.Load() {
+		return true
+	}
+	return c.warmed.Load()
+}
+
 // ProjectInitializationPending reports whether an opened Roslyn
 // solution/project is still loading (opened, but the completion signal has
 // not arrived). The status bar uses it to show loading instead of ready.
