@@ -121,7 +121,7 @@ func TestLspSegmentDisplay(t *testing.T) {
 		{"ready and loaded", lsp.ServerReady, true, false, true, on, "◉", 0},
 		{"not started shows nothing", lsp.ServerStopped, true, false, true, on, "", 0},
 		{"failed", lsp.ServerFailed, true, false, true, on, "⚠", term.StyleDanger},
-		{"loading glyph only while F12 segment carries text", lsp.ServerReady, true, true, false, on, "◌", 0},
+		{"empty while F12 segment carries text", lsp.ServerReady, true, true, false, on, "", 0},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

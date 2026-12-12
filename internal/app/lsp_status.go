@@ -106,7 +106,10 @@ func lspSegmentDisplay(state lsp.ServerState, binaryOK, pending bool, now time.T
 			glyph = " "
 		}
 		if !withText {
-			return glyph, 0
+			// A nav request is in flight: its own segment (right after
+			// this one) carries the loading text; stay empty here so
+			// the indicator never appears in two places at once.
+			return "", 0
 		}
 		return glyph + " " + i18n.Text("status.lspLoading"), 0
 	}
@@ -214,8 +217,12 @@ func (a *App) syncNavRequestSegment() {
 	if a.navRequestPending {
 		text = string(widgets.SpinnerRune(time.Since(a.navRequestStartedAt))) + " " + i18n.Text("status.lspLoading")
 	}
+	// Priority 502 keeps the request segment right after the language
+	// (500) and LSP (501) segments: loading text always sits at the same
+	// place, whether it comes from this segment (request in flight) or
+	// from the LSP segment (server busy, no request running).
 	a.Status.SetSegment(view.StatusSegment{
-		ID: "lsp-request", Side: "right", Priority: 499, Attached: true,
+		ID: "lsp-request", Side: "right", Priority: 502, Attached: true,
 		Text: text,
 	})
 }
