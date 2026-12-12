@@ -808,6 +808,74 @@ func TestApplyLocationResultAnsweredImplDiscarded(t *testing.T) {
 	}
 }
 
+// While the persistent index is still building, a ripgrep scan of type
+// declarations previews goto-symbol results.
+func TestRipgrepDeclarationSymbolsAndPreviewApply(t *testing.T) {
+	a := prepareListenTestApp(t)
+	root := t.TempDir()
+	write := func(rel, body string) string {
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	write("src/IDataContext.cs", "namespace N;\npublic interface IDataContext { }\n")
+	write("src/DataContext.cs", "namespace N;\npublic sealed class DataContext : IDataContext { }\n")
+	write("src/Usage.cs", "namespace N;\npublic static class Consumer { static IDataContext Make() => new DataContext(); }\n")
+
+	symbols := a.ripgrepDeclarationSymbols(context.Background(), []string{root}, "data")
+	got := map[string]bool{}
+	for _, s := range symbols {
+		got[s.Name] = true
+	}
+	if !got["IDataContext"] || !got["DataContext"] || got["Consumer"] {
+		t.Fatalf("ripgrep declaration symbols = %v, want IDataContext+DataContext only", got)
+	}
+
+	palette := ui.NewSymbolDialogWidget()
+	state := &workspaceSymbolSearchState{palette: palette, generation: 3}
+	a.symbolSearch = state
+	a.ShowDialog(palette)
+
+	if a.applyRipgrepPreview(state, 2, symbols) {
+		t.Fatal("stale-generation preview applied")
+	}
+	if !a.applyRipgrepPreview(state, 3, symbols) {
+		t.Fatal("current preview not applied")
+	}
+	if len(palette.Items) == 0 {
+		t.Fatal("preview did not populate the palette")
+	}
+	if a.applyRipgrepPreview(state, 3, symbols) {
+		t.Fatal("preview overwrote an already-populated list")
+	}
+}
+
+// Without ripgrep on PATH both local previews degrade to nothing: the
+// dialog and find-references fall back to index/server results only.
+func TestRipgrepPreviewWithoutRipgrep(t *testing.T) {
+	a := prepareListenTestApp(t)
+	t.Setenv("PATH", t.TempDir())
+
+	root := t.TempDir()
+	path := filepath.Join(root, "IDataContext.cs")
+	if err := os.WriteFile(path, []byte("public interface IDataContext { }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a.Workspace = workspace.New([]string{root})
+
+	if got := a.ripgrepDeclarationSymbols(context.Background(), []string{root}, "Data"); len(got) != 0 {
+		t.Fatalf("symbols = %v, want none without ripgrep", got)
+	}
+	if got := a.localReferenceLocations(context.Background(), "IDataContext", path); len(got) != 0 {
+		t.Fatalf("locations = %v, want none without ripgrep", got)
+	}
+}
+
 // The status bar shows the in-flight definition request from the press
 // until its result lands; a stale (superseded) result neither jumps nor
 // clears the newer request's indicator.
