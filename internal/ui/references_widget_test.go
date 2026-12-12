@@ -2,6 +2,7 @@ package ui
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/eugenioenko/ttt/internal/i18n"
@@ -42,6 +43,53 @@ func TestReferencesWidgetEmptyStateDrawTextWidth(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A local preview shows a marked header row above the items, and
+// clicks are offset by it.
+func TestReferencesWidgetLocalPreviewHeader(t *testing.T) {
+	r := NewReferencesWidget()
+	r.SetItems([]ReferenceItem{
+		{File: "/work/A.cs", Line: 0, Col: 0, Text: "first"},
+		{File: "/work/B.cs", Line: 1, Col: 0, Text: "second"},
+	})
+	r.SetLocalPreview(true)
+	if !r.IsLocalPreview() {
+		t.Fatal("IsLocalPreview = false after SetLocalPreview(true)")
+	}
+
+	grid := makeGrid(40, 6)
+	r.Render(NewRenderSurface(grid, Rect{W: 40, H: 6}))
+	text := gridText(grid)
+	if !strings.Contains(text, "Local preview") {
+		t.Fatalf("header row missing local-preview mark:\n%s", text)
+	}
+	if !strings.Contains(text, "A.cs:1:1") {
+		t.Fatalf("first item not rendered below the header:\n%s", text)
+	}
+
+	var navigated string
+	r.OnNavigate = func(file string, line, col int) { navigated = file }
+	// Rect is unset in this render-only setup (origin 0,0): row 1 is the
+	// first item under the header.
+	r.HandleEvent(tcell.NewEventMouse(2, 1, tcell.Button1, tcell.ModNone))
+	if navigated != "/work/A.cs" {
+		t.Fatalf("click under header navigated to %q, want A.cs", navigated)
+	}
+
+	r.SetLocalPreview(false)
+	grid = makeGrid(40, 6)
+	r.Render(NewRenderSurface(grid, Rect{W: 40, H: 6}))
+	if strings.Contains(gridText(grid), "Local preview") {
+		t.Fatal("header still shown after the server list replaced the preview")
+	}
+
+	r.SetServerLabel("C# — server results")
+	grid = makeGrid(40, 6)
+	r.Render(NewRenderSurface(grid, Rect{W: 40, H: 6}))
+	if text := gridText(grid); !strings.Contains(text, "C# — server results") {
+		t.Fatalf("server header row missing provenance label:\n%s", text)
 	}
 }
 

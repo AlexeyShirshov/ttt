@@ -739,6 +739,9 @@ func TestApplyReferencesResultLocalPreviewKeepsPending(t *testing.T) {
 	if got := len(a.References.Items); got != 1 {
 		t.Fatalf("reference items = %d, want the local preview shown", got)
 	}
+	if !a.References.IsLocalPreview() {
+		t.Fatal("local preview flag not set on the panel")
+	}
 
 	if !a.applyReferencesResult(&ReferencesResult{Gen: gen, Locations: []lsp.Location{loc, loc}}) {
 		t.Fatal("server reply not applied")
@@ -769,11 +772,17 @@ func TestApplyReferencesResultAnsweredKeepsFocus(t *testing.T) {
 	a.navPopupAnsweredGen = gen
 	a.Root.SetFocus(a.EditorGroup)
 
-	if !a.applyReferencesResult(&ReferencesResult{Gen: gen, Locations: []lsp.Location{loc, loc}}) {
+	if !a.applyReferencesResult(&ReferencesResult{Gen: gen, Lang: "C#", Locations: []lsp.Location{loc, loc}}) {
 		t.Fatal("server reply not applied")
 	}
 	if a.navRequestPending {
 		t.Fatal("server reply did not clear the pending request")
+	}
+	if a.References.IsLocalPreview() {
+		t.Fatal("server reply did not clear the local-preview mark")
+	}
+	if got := a.References.SourceLabel(); !strings.Contains(got, "C#") {
+		t.Fatalf("source label = %q, want the C# server provenance", got)
 	}
 	if got := len(a.References.Items); got != 2 {
 		t.Fatalf("reference items = %d, want the server reply replacing the preview", got)
