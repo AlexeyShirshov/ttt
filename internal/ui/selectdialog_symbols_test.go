@@ -36,6 +36,31 @@ func TestSymbolPaletteQueriesOnTypingAndLocksMode(t *testing.T) {
 	}
 }
 
+// Hovering a row whose path detail was truncated shows the full detail
+// in a tooltip anchored at the mouse.
+func TestSymbolPaletteHoverTooltipShowsTruncatedPath(t *testing.T) {
+	p := NewSymbolDialogWidget()
+	longDetail := "very/long/path/to/some/deeply/nested/project/module/DataContext/IDataContext.cs:16"
+	p.SetSymbols([]PaletteItem{{ID: "0", Label: "IDataContext", Detail: longDetail}})
+
+	grid := makeGrid(160, 40)
+	p.Render(NewRenderSurface(grid, Rect{W: 160, H: 40}))
+	if strings.Contains(gridText(grid), longDetail) {
+		t.Fatal("setup: the long detail fits the row, want it truncated")
+	}
+
+	p.HandleEvent(tcell.NewEventMouse(p.boxX+4, p.boxY+3, tcell.ButtonNone, tcell.ModNone))
+	if !p.hoverRow || p.hoverIdx != 0 {
+		t.Fatalf("hoverRow=%v hoverIdx=%d, want the first row tracked", p.hoverRow, p.hoverIdx)
+	}
+
+	grid = makeGrid(160, 40)
+	p.Render(NewRenderSurface(grid, Rect{W: 160, H: 40}))
+	if text := gridText(grid); !strings.Contains(text, longDetail) {
+		t.Fatalf("tooltip did not show the full detail:\n%s", text)
+	}
+}
+
 func TestSymbolPaletteLoadingRowAndActivation(t *testing.T) {
 	p := NewSymbolDialogWidget()
 	p.SetSymbolsLoading(true)
