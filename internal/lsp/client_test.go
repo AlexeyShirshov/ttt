@@ -735,6 +735,29 @@ func TestClientWarmedAfterSolutionWideQuery(t *testing.T) {
 	}
 }
 
+func TestUnwarmedClientsListing(t *testing.T) {
+	c, _ := pipeClient(t)
+	m := &Manager{servers: map[string]*serverStart{
+		clientKey("roslyn", "/work"): {client: c},
+	}}
+	if got := m.UnwarmedClients(); len(got) != 0 {
+		t.Fatalf("unwarmed before any project open = %v, want none (non-awaited clients report warmed)", got)
+	}
+	c.projectInitAwaited.Store(true)
+	if got := m.UnwarmedClients(); len(got) != 0 {
+		t.Fatalf("unwarmed while projects still loading = %v, want none", got)
+	}
+	c.handleNotification("workspace/projectInitializationComplete", nil)
+	got := m.UnwarmedClients()
+	if len(got) != 1 || got[0].Server != "roslyn" || got[0].WorkDir != "/work" {
+		t.Fatalf("unwarmed after init = %+v, want the roslyn /work client", got)
+	}
+	c.warmed.Store(true)
+	if got := m.UnwarmedClients(); len(got) != 0 {
+		t.Fatalf("unwarmed after warming = %v, want none", got)
+	}
+}
+
 func TestWorkspaceSymbolsWaitsForProjectInitialization(t *testing.T) {
 	c, server := pipeClient(t)
 	c.workspaceSymbols = true

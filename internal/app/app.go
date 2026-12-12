@@ -127,6 +127,7 @@ type App struct {
 	navCancel           context.CancelFunc
 	navPopupGen         uint64
 	navPopupAnsweredGen uint64
+	warmupStarted       map[string]bool
 	// Cached C# workspace anchor for the status segment; recomputed only
 	// when the workspace root set changes.
 	anchorCacheKey      string

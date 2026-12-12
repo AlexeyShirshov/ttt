@@ -145,6 +145,32 @@ func (m *Manager) AnyNotWarmed() bool {
 	return false
 }
 
+// UnwarmedClient identifies one ready-but-not-warmed server process.
+type UnwarmedClient struct {
+	Server  string
+	WorkDir string
+}
+
+// UnwarmedClients lists clients whose projects finished loading but
+// that have not completed a solution-wide semantic query yet (see
+// Client.Warmed). Safe to call from the UI.
+func (m *Manager) UnwarmedClients() []UnwarmedClient {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []UnwarmedClient
+	for key, start := range m.servers {
+		if start.client == nil || start.client.Warmed() || start.client.ProjectInitializationPending() {
+			continue
+		}
+		workDir := key
+		if i := strings.IndexByte(key, 0); i >= 0 {
+			workDir = key[i+1:]
+		}
+		out = append(out, UnwarmedClient{Server: serverForKey(key), WorkDir: workDir})
+	}
+	return out
+}
+
 // AnyProjectInitPending reports whether any client's projects are still
 // loading. Safe to call from the UI.
 func (m *Manager) AnyProjectInitPending() bool {
