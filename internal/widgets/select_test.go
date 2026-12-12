@@ -1,6 +1,7 @@
 package widgets
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/gdamore/tcell/v3"
@@ -261,18 +262,49 @@ func TestSelectHeightInlineWithDivider(t *testing.T) {
 	}
 }
 
-func TestSelectHeightCappedAt11(t *testing.T) {
-	// Many items: height should be capped at 11
-	items := makeSelectItems(
-		"A", "B", "C", "D", "E", "F", "G", "H", "I", "J",
-		"K", "L", "M", "N", "O",
-	)
+func TestSelectHeightCappedAt21(t *testing.T) {
+	// Many items: height should be capped at 21
+	labels := make([]string, 30)
+	for i := range labels {
+		labels[i] = string(rune('A' + i%26))
+	}
 	sw := NewSelectWidget(SelectConfig{
-		Items: items,
+		Items: makeSelectItems(labels...),
 	})
 
-	if got := sw.Height(); got != 11 {
-		t.Errorf("expected Height=11 (capped), got %d", got)
+	if got := sw.Height(); got != 21 {
+		t.Errorf("expected Height=21 (capped), got %d", got)
+	}
+}
+
+// PgUp/PgDn/Home/End move the selection by page/list bounds.
+func TestSelectPagingKeys(t *testing.T) {
+	labels := make([]string, 30)
+	for i := range labels {
+		labels[i] = fmt.Sprintf("Item%02d", i)
+	}
+	sw := NewSelectWidget(SelectConfig{
+		Items:       makeSelectItems(labels...),
+		ShowDivider: true,
+	})
+	// Visible list = rect height 13 - (divider, input, divider) = 10 rows.
+	sw.SetRect(Rect{X: 0, Y: 0, W: 40, H: 13})
+
+	sendKey(sw, tcell.KeyPgDn)
+	if sw.selected != 10 {
+		t.Errorf("after PgDn selected = %d, want 10 (one page)", sw.selected)
+	}
+	sendKey(sw, tcell.KeyEnd)
+	if sw.selected != 29 {
+		t.Errorf("after End selected = %d, want 29", sw.selected)
+	}
+	sendKey(sw, tcell.KeyPgUp)
+	if sw.selected != 19 {
+		t.Errorf("after PgUp selected = %d, want 19", sw.selected)
+	}
+	sendKey(sw, tcell.KeyHome)
+	if sw.selected != 0 {
+		t.Errorf("after Home selected = %d, want 0", sw.selected)
 	}
 }
 

@@ -39,14 +39,15 @@ const (
 // Record is one indexed declaration. Line/Col are 0-based; Col is a rune
 // index within the line.
 type Record struct {
-	Name      string `json:"name"`
-	Kind      int    `json:"kind"`
-	Container string `json:"container,omitempty"`
-	Path      string `json:"path"`
-	Line      int    `json:"line"`
-	Col       int    `json:"col"`
-	EndLine   int    `json:"endLine"`
-	EndCol    int    `json:"endCol"`
+	Name      string   `json:"name"`
+	Kind      int      `json:"kind"`
+	Container string   `json:"container,omitempty"`
+	Path      string   `json:"path"`
+	Line      int      `json:"line"`
+	Col       int      `json:"col"`
+	EndLine   int      `json:"endLine"`
+	EndCol    int      `json:"endCol"`
+	Bases     []string `json:"bases,omitempty"`
 }
 
 type fileEntry struct {
@@ -61,7 +62,7 @@ type Store struct {
 	Files   map[string]*fileEntry `json:"files"`
 }
 
-const storeVersion = 1
+const storeVersion = 2
 
 func NewStore() *Store {
 	return &Store{Version: storeVersion, Files: make(map[string]*fileEntry)}
@@ -126,6 +127,49 @@ func (s *Store) Records() []Record {
 	var out []Record
 	for _, p := range paths {
 		out = append(out, s.Files[p].Symbols...)
+	}
+	return out
+}
+
+// Implementations returns the class/struct records that derive directly
+// or transitively from typeName, matched by simple base name, in record
+// order. Interface records participate in the graph as intermediates
+// (a class implementing a sub-interface of the target counts) but are
+// never returned themselves.
+func Implementations(records []Record, typeName string) []Record {
+	if typeName == "" {
+		return nil
+	}
+	children := make(map[string][]int)
+	for i, r := range records {
+		if r.Kind != KindClass && r.Kind != KindStruct && r.Kind != KindInterface {
+			continue
+		}
+		for _, b := range r.Bases {
+			children[b] = append(children[b], i)
+		}
+	}
+	wanted := make(map[int]bool)
+	seen := map[string]bool{typeName: true}
+	queue := []string{typeName}
+	for len(queue) > 0 {
+		name := queue[0]
+		queue = queue[1:]
+		for _, idx := range children[name] {
+			if records[idx].Kind == KindClass || records[idx].Kind == KindStruct {
+				wanted[idx] = true
+			}
+			if !seen[records[idx].Name] {
+				seen[records[idx].Name] = true
+				queue = append(queue, records[idx].Name)
+			}
+		}
+	}
+	var out []Record
+	for i, r := range records {
+		if wanted[i] {
+			out = append(out, r)
+		}
 	}
 	return out
 }

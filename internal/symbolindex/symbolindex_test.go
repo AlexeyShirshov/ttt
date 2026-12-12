@@ -93,6 +93,69 @@ func TestExtractCSharpDeclarations(t *testing.T) {
 	}
 }
 
+func TestExtractBasesAndImplementations(t *testing.T) {
+	src := `
+namespace N;
+public interface IService { }
+public interface IDerivedService : IService { }
+public class Base : IService { }
+public sealed class Direct : IService { }
+public sealed class ViaBase : Base { }
+public sealed class ViaInterface : IDerivedService { }
+public sealed class Qualified : N.IService, global::Other.IThing { }
+public sealed class Generic : Base<int> { }
+public record Rec(int X) : IService;
+public interface IOther { }
+public sealed class Unrelated : IOther { }
+`
+	records := ExtractCSharp("Impl.cs", []byte(src))
+	byName := make(map[string]Record)
+	for _, rec := range records {
+		if _, dup := byName[rec.Name]; !dup {
+			byName[rec.Name] = rec
+		}
+	}
+	wantBases := map[string][]string{
+		"Base":         {"IService"},
+		"Direct":       {"IService"},
+		"ViaBase":      {"Base"},
+		"ViaInterface": {"IDerivedService"},
+		"Qualified":    {"IService", "IThing"},
+		"Generic":      {"Base"},
+		"Rec":          {"IService"},
+	}
+	for name, want := range wantBases {
+		rec, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing record %q", name)
+		}
+		if len(rec.Bases) != len(want) {
+			t.Fatalf("%s bases = %v, want %v", name, rec.Bases, want)
+		}
+		for i := range want {
+			if rec.Bases[i] != want[i] {
+				t.Fatalf("%s bases = %v, want %v", name, rec.Bases, want)
+			}
+		}
+	}
+
+	implNames := map[string]bool{}
+	for _, rec := range Implementations(records, "IService") {
+		implNames[rec.Name] = true
+	}
+	for _, name := range []string{"Base", "Direct", "ViaBase", "ViaInterface", "Qualified", "Generic", "Rec"} {
+		if !implNames[name] {
+			t.Errorf("Implementations(IService) missing %q (have %v)", name, implNames)
+		}
+	}
+	if implNames["Unrelated"] || implNames["IDerivedService"] {
+		t.Errorf("Implementations(IService) = %v, want no Unrelated/interface records", implNames)
+	}
+	if got := Implementations(records, "Missing"); len(got) != 0 {
+		t.Errorf("Implementations(Missing) = %v, want none", got)
+	}
+}
+
 func keys(m map[string]Record) []string {
 	out := make([]string, 0, len(m))
 	for k := range m {

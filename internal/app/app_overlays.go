@@ -176,6 +176,13 @@ func (a *App) ShowSelectDialog(title string, items []widgets.SelectItem, onSelec
 }
 
 func (a *App) showSelectDialog(title string, items []widgets.SelectItem, selected string, onSelect func(id string), onChange func(id string)) {
+	a.showSelectDialogSized(title, items, selected, 50, onSelect, onChange, nil)
+}
+
+// showSelectDialogSized is showSelectDialog with an explicit dialog width
+// and a dismiss hook (fired when the list is dismissed without a
+// selection, e.g. Escape).
+func (a *App) showSelectDialogSized(title string, items []widgets.SelectItem, selected string, width int, onSelect func(id string), onChange func(id string), onDismiss func()) {
 	sel := widgets.NewSelectWidget(widgets.SelectConfig{
 		Items:       items,
 		ShowDivider: true,
@@ -183,14 +190,19 @@ func (a *App) showSelectDialog(title string, items []widgets.SelectItem, selecte
 			a.DismissDialog()
 			onSelect(id)
 		},
-		OnChange:  onChange,
-		OnDismiss: func() { a.DismissDialog() },
+		OnChange: onChange,
+		OnDismiss: func() {
+			if onDismiss != nil {
+				onDismiss()
+			}
+			a.DismissDialog()
+		},
 	})
 	if selected != "" {
 		sel.SetSelectedID(selected)
 	}
 
-	dialog := widgets.NewDialogWidget(50)
+	dialog := widgets.NewDialogWidget(width)
 	dialog.Title = title
 	dialog.Borders = *a.Borders
 	dialog.SetContent(sel)

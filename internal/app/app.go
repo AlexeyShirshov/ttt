@@ -125,6 +125,7 @@ type App struct {
 	navRequestPending   bool
 	navRequestStartedAt time.Time
 	navCancel           context.CancelFunc
+	navPopupGen         uint64
 	// Cached C# workspace anchor for the status segment; recomputed only
 	// when the workspace root set changes.
 	anchorCacheKey      string
