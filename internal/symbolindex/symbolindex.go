@@ -224,9 +224,17 @@ type ScanStats struct {
 
 // Scan walks the roots for C# sources, reusing store entries whose file
 // mtime+size are unchanged and reparsing the rest. Entries for files that
-// no longer exist are dropped (invalidation on use).
-func Scan(ctx context.Context, roots []string, store *Store) (ScanStats, error) {
+// no longer exist are dropped (invalidation on use). excludeDirs lists
+// additional directory names to skip anywhere in the tree (global and
+// per-project scan settings); built-in skips always apply.
+func Scan(ctx context.Context, roots []string, store *Store, excludeDirs []string) (ScanStats, error) {
 	var stats ScanStats
+	excluded := make(map[string]bool, len(excludeDirs))
+	for _, d := range excludeDirs {
+		if d = strings.TrimSpace(d); d != "" {
+			excluded[d] = true
+		}
+	}
 	seen := make(map[string]bool)
 	for _, root := range roots {
 		if root == "" {
@@ -240,7 +248,7 @@ func Scan(ctx context.Context, roots []string, store *Store) (ScanStats, error) 
 				return ctxErr
 			}
 			if entry.IsDir() {
-				if path != root && (skippedDirs[entry.Name()] || strings.HasPrefix(entry.Name(), ".")) {
+				if path != root && (skippedDirs[entry.Name()] || excluded[entry.Name()] || strings.HasPrefix(entry.Name(), ".")) {
 					return filepath.SkipDir
 				}
 				return nil

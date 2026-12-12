@@ -132,7 +132,7 @@ func (a *App) WarmUpLanguageServer() {
 		}
 		serverKey, workDir, targetPath = key, root, anchor
 		if !strings.EqualFold(filepath.Ext(targetPath), ".cs") {
-			targetPath = firstProjectCSharpFile(root)
+			targetPath = firstProjectCSharpFile(root, a.effectiveScanExcludes([]string{root}))
 		}
 		if targetPath == "" {
 			a.StatusWarn(i18n.Format("status.languageServerIsNotConfigured", i18n.Args{"lang": "csharp"}))
@@ -198,7 +198,7 @@ func (a *App) maybeStartAutoWarmup() {
 			}
 		}
 		if target == "" {
-			target = firstProjectCSharpFile(c.WorkDir)
+			target = firstProjectCSharpFile(c.WorkDir, a.effectiveScanExcludes([]string{c.WorkDir}))
 		}
 		if target == "" {
 			continue
@@ -209,44 +209,99 @@ func (a *App) maybeStartAutoWarmup() {
 	}
 }
 
+// projectLSPSettings holds the per-project LSP overrides read from
+// <root>/.ttt/settings.json. Nil fields mean "not set in the project".
+type projectLSPSettings struct {
+	autoWarmup     *bool
+	idleTimeoutSec *int
+	excludeDirs    []string
+}
+
+// projectLSP returns the cached per-project overrides for a server
+// root, reading <root>/.ttt/settings.json on first use in the session.
+func (a *App) projectLSP(workDir string) projectLSPSettings {
+	if a.projectLSPCache == nil {
+		a.projectLSPCache = map[string]projectLSPSettings{}
+	}
+	if v, ok := a.projectLSPCache[workDir]; ok {
+		return v
+	}
+	v := readProjectLSPSettings(workDir)
+	a.projectLSPCache[workDir] = v
+	return v
+}
+
 // projectAutoWarmupEnabled resolves the effective auto-warmup setting
-// for a server root: a per-project override in <root>/.ttt/settings.json
-// (lsp.autoWarmup) wins over the global setting. Results are cached per
-// root for the session, like the symbol index scan.
+// for a server root: a per-project override wins over the global one.
 func (a *App) projectAutoWarmupEnabled(workDir string) bool {
-	if a.warmupProjectCache == nil {
-		a.warmupProjectCache = map[string]*bool{}
-	}
-	if v, ok := a.warmupProjectCache[workDir]; ok {
-		if v != nil {
-			return *v
-		}
-		return a.Settings.LSP.AutoWarmupEnabled()
-	}
-	v := readProjectAutoWarmup(workDir)
-	a.warmupProjectCache[workDir] = v
-	if v != nil {
+	if v := a.projectLSP(workDir).autoWarmup; v != nil {
 		return *v
 	}
 	return a.Settings.LSP.AutoWarmupEnabled()
 }
 
-// readProjectAutoWarmup returns the lsp.autoWarmup override from
-// <workDir>/.ttt/settings.json, or nil when absent/unreadable.
-func readProjectAutoWarmup(workDir string) *bool {
+// lspIdleTimeoutFor resolves the idle server lifetime for a root: the
+// per-project override wins over the global setting.
+func (a *App) lspIdleTimeoutFor(workDir string) time.Duration {
+	if v := a.projectLSP(workDir).idleTimeoutSec; v != nil && *v >= 0 {
+		return time.Duration(*v) * time.Second
+	}
+	return a.Settings.LSP.IdleTimeout()
+}
+
+// readProjectLSPSettings reads the lsp overrides from
+// <workDir>/.ttt/settings.json. Missing or invalid files yield no
+// overrides.
+func readProjectLSPSettings(workDir string) projectLSPSettings {
 	data, err := os.ReadFile(filepath.Join(workDir, ".ttt", "settings.json"))
 	if err != nil {
-		return nil
+		return projectLSPSettings{}
 	}
 	var parsed struct {
 		LSP struct {
-			AutoWarmup *bool `json:"autoWarmup"`
+			AutoWarmup     *bool `json:"autoWarmup"`
+			IdleTimeoutSec *int  `json:"idleTimeoutSec"`
 		} `json:"lsp"`
+		Scan struct {
+			ExcludeDirs []string `json:"excludeDirs"`
+		} `json:"scan"`
 	}
 	if err := json.Unmarshal(data, &parsed); err != nil {
-		return nil
+		return projectLSPSettings{}
 	}
-	return parsed.LSP.AutoWarmup
+	return projectLSPSettings{autoWarmup: parsed.LSP.AutoWarmup, idleTimeoutSec: parsed.LSP.IdleTimeoutSec, excludeDirs: parsed.Scan.ExcludeDirs}
+}
+
+// effectiveScanExcludes unions the global scan exclusions with each
+// root's per-project additions (deduplicated, order stable).
+func (a *App) effectiveScanExcludes(roots []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(list []string) {
+		for _, d := range list {
+			if d = strings.TrimSpace(d); d != "" && !seen[d] {
+				seen[d] = true
+				out = append(out, d)
+			}
+		}
+	}
+	add(a.Settings.Scan.ExcludeDirs)
+	for _, root := range roots {
+		add(a.projectLSP(root).excludeDirs)
+	}
+	return out
+}
+
+// rgExcludeGlobs renders directory names as ripgrep exclude globs
+// (comma-separated, matching the search.Options.Exclude convention).
+func rgExcludeGlobs(dirs []string) string {
+	globs := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		if d = strings.TrimSpace(d); d != "" {
+			globs = append(globs, "**/"+d+"/**")
+		}
+	}
+	return strings.Join(globs, ",")
 }
 
 // warmupTargetInLines finds a ubiquitous symbol to warm the server
@@ -292,20 +347,31 @@ func warmupTargetInLines(lines []string) (int, int, bool) {
 	return 0, 0, false
 }
 
-func skippedWarmupDir(name string) bool {
-	return strings.HasPrefix(name, ".") || name == "bin" || name == "obj" || name == "node_modules" || name == "artifacts" || name == "BenchmarkDotNet.Artifacts" || name == "TestResults"
+func skippedWarmupDir(name string, excluded map[string]bool) bool {
+	return strings.HasPrefix(name, ".") || name == "bin" || name == "obj" || name == "node_modules" || name == "artifacts" || name == "BenchmarkDotNet.Artifacts" || name == "TestResults" || excluded[name]
+}
+
+func warmupExcludeSet(dirs []string) map[string]bool {
+	set := make(map[string]bool, len(dirs))
+	for _, d := range dirs {
+		if d = strings.TrimSpace(d); d != "" {
+			set[d] = true
+		}
+	}
+	return set
 }
 
 // firstCSharpFile returns the first .cs file under root, skipping
-// hidden and build/vendor directories.
-func firstCSharpFile(root string) string {
+// hidden, build/vendor, and caller-excluded directories.
+func firstCSharpFile(root string, excludeDirs []string) string {
+	excluded := warmupExcludeSet(excludeDirs)
 	found := ""
 	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
 		if entry.IsDir() {
-			if path != root && skippedWarmupDir(entry.Name()) {
+			if path != root && skippedWarmupDir(entry.Name(), excluded) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -365,9 +431,10 @@ func solutionProjectDir(root string) string {
 // under root: the first source file in the first solution project's
 // directory (so the file is in the opened solution), falling back to
 // the first project directory found by walking, then to any .cs file.
-func firstProjectCSharpFile(root string) string {
+func firstProjectCSharpFile(root string, excludeDirs []string) string {
+	excluded := warmupExcludeSet(excludeDirs)
 	if dir := solutionProjectDir(root); dir != "" {
-		if f := firstCSharpFile(dir); f != "" {
+		if f := firstCSharpFile(dir, excludeDirs); f != "" {
 			return f
 		}
 	}
@@ -377,7 +444,7 @@ func firstProjectCSharpFile(root string) string {
 			return nil
 		}
 		if entry.IsDir() {
-			if path != root && skippedWarmupDir(entry.Name()) {
+			if path != root && skippedWarmupDir(entry.Name(), excluded) {
 				return filepath.SkipDir
 			}
 			return nil
@@ -389,11 +456,11 @@ func firstProjectCSharpFile(root string) string {
 		return nil
 	})
 	if projDir != "" {
-		if f := firstCSharpFile(projDir); f != "" {
+		if f := firstCSharpFile(projDir, excludeDirs); f != "" {
 			return f
 		}
 	}
-	return firstCSharpFile(root)
+	return firstCSharpFile(root, excludeDirs)
 }
 
 // localReferenceLocations scans the workspace roots for whole-word
@@ -411,6 +478,7 @@ func (a *App) localReferenceLocations(ctx context.Context, name, sourcePath stri
 	opts := search.Options{
 		CaseSensitive: true,
 		UseRegex:      true,
+		Exclude:       rgExcludeGlobs(a.effectiveScanExcludes(roots)),
 		Query:         `\b` + name + `\b`,
 	}
 	if ext := filepath.Ext(sourcePath); ext != "" {

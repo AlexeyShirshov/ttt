@@ -128,7 +128,7 @@ type App struct {
 	navPopupGen         uint64
 	navPopupAnsweredGen uint64
 	warmupStarted       map[string]bool
-	warmupProjectCache  map[string]*bool
+	projectLSPCache     map[string]projectLSPSettings
 	// Cached C# workspace anchor for the status segment; recomputed only
 	// when the workspace root set changes.
 	anchorCacheKey      string

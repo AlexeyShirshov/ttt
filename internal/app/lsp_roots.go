@@ -76,13 +76,12 @@ func (a *App) unpinLSPRoot(path string) {
 	a.lspDocRootsMu.Unlock()
 }
 
-// lspIdleTimeout is how long a root's server outlives its last open document,
-// so closing and reopening a file does not pay for a cold start. It must
+// The idle lifetime itself comes from lspIdleTimeoutFor (global setting
+// or per-project override; see config.LSPSettings.IdleTimeout). It must
 // dwarf the restart cost: a Roslyn server on a large solution takes
 // ~25s to reload projects and minutes to rebuild semantic models for
 // the first solution-wide query, so a short idle stop turns ordinary
 // tab churn into repeated cold starts.
-const lspIdleTimeout = 10 * time.Minute
 
 // lspAfterFunc schedules idle stops; tests replace it to fire them on demand.
 var lspAfterFunc = func(d time.Duration, f func()) { time.AfterFunc(d, f) }
@@ -109,7 +108,7 @@ func (a *App) scheduleLSPIdleStop(server, root string) {
 	}
 	a.lspIdleGens[pin]++
 	gen := a.lspIdleGens[pin]
-	lspAfterFunc(lspIdleTimeout, func() {
+	lspAfterFunc(a.lspIdleTimeoutFor(root), func() {
 		idle := func() bool {
 			a.lspDocRootsMu.Lock()
 			defer a.lspDocRootsMu.Unlock()

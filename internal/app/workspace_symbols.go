@@ -279,6 +279,7 @@ func (a *App) startSymbolIndexScan(state *workspaceSymbolSearchState) {
 	}
 	key := symbolIndexRootsKey(roots)
 	serverKey := state.serverKey
+	excludeDirs := a.effectiveScanExcludes(roots)
 	a.symbolIndexActive = true
 	task := NewTask[symbolIndexResult](a, asynctask.TaskOptions{})
 	a.symbolIndexTask = task
@@ -288,7 +289,7 @@ func (a *App) startSymbolIndexScan(state *workspaceSymbolSearchState) {
 		if loadErr != nil {
 			a.LogOutputAsync("warn", "lsp:"+serverKey, "symbol index load failed, rebuilding: "+lsp.SanitizeLSPText(loadErr.Error(), maxWorkspaceSymbolErrorRunes))
 		}
-		stats, err := symbolindex.Scan(ctx, roots, store)
+		stats, err := symbolindex.Scan(ctx, roots, store, excludeDirs)
 		if err != nil {
 			return symbolIndexResult{}, err
 		}
@@ -513,6 +514,7 @@ func (a *App) ripgrepDeclarationSymbols(ctx context.Context, roots []string, que
 		CaseSensitive: false,
 		UseRegex:      true,
 		Include:       "*.cs",
+		Exclude:       rgExcludeGlobs(a.effectiveScanExcludes(roots)),
 		Query:         pattern,
 	}, roots)
 	if err != nil || len(found) == 0 {
