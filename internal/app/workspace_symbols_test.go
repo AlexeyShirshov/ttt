@@ -751,6 +751,63 @@ func TestApplyReferencesResultLocalPreviewKeepsPending(t *testing.T) {
 	}
 }
 
+// Once the user answers a local preview (jumps from the list), the
+// pending server search keeps running — the segment stays — and its
+// reply refreshes the panel silently without stealing keyboard focus.
+func TestApplyReferencesResultAnsweredKeepsFocus(t *testing.T) {
+	a := prepareListenTestApp(t)
+	loc := lsp.Location{URI: "file:///work/A.cs", Range: lsp.Range{
+		Start: lsp.Position{Line: 1, Character: 0},
+		End:   lsp.Position{Line: 1, Character: 1},
+	}}
+
+	gen, _ := a.beginNavRequest()
+	if !a.applyReferencesResult(&ReferencesResult{Gen: gen, Local: true, Locations: []lsp.Location{loc}}) {
+		t.Fatal("local preview not applied")
+	}
+	// Simulate jumping from the preview: answered, focus back in editor.
+	a.navPopupAnsweredGen = gen
+	a.Root.SetFocus(a.EditorGroup)
+
+	if !a.applyReferencesResult(&ReferencesResult{Gen: gen, Locations: []lsp.Location{loc, loc}}) {
+		t.Fatal("server reply not applied")
+	}
+	if a.navRequestPending {
+		t.Fatal("server reply did not clear the pending request")
+	}
+	if got := len(a.References.Items); got != 2 {
+		t.Fatalf("reference items = %d, want the server reply replacing the preview", got)
+	}
+	if a.Root.Focused == a.References {
+		t.Fatal("answered server reply stole keyboard focus into the panel")
+	}
+}
+
+// An implementations reply for an already-answered local popup is
+// discarded: no second popup, no jump.
+func TestApplyLocationResultAnsweredImplDiscarded(t *testing.T) {
+	a := prepareListenTestApp(t)
+	loc := lsp.Location{URI: "file:///work/ImplA.cs", Range: lsp.Range{
+		Start: lsp.Position{Line: 3, Character: 0},
+		End:   lsp.Position{Line: 3, Character: 1},
+	}}
+
+	gen, _ := a.beginNavRequest()
+	a.navPopupAnsweredGen = gen
+	if a.applyLocationResultEvent(&LocationResult{
+		Method: "textDocument/implementation", Gen: gen,
+		Locations: []lsp.Location{loc, loc},
+	}) {
+		t.Fatal("answered implementations reply reported success")
+	}
+	if a.navRequestPending {
+		t.Fatal("answered reply did not clear the pending request")
+	}
+	if a.Root.HasModalOverlay() {
+		t.Fatal("answered reply reopened the implementations popup")
+	}
+}
+
 // The status bar shows the in-flight definition request from the press
 // until its result lands; a stale (superseded) result neither jumps nor
 // clears the newer request's indicator.
