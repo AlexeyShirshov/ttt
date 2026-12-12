@@ -395,6 +395,10 @@ func RunEventLoop(
 				if app.applyLocationResultEvent(v) {
 					syncStatus()
 				}
+			case *WarmupResult:
+				if app.finishNavRequest(v.Gen) {
+					syncStatus()
+				}
 			case *RenameResult:
 				app.ApplyWorkspaceEdit(v.Edit)
 			case *CodeActionResult:

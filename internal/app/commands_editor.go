@@ -735,6 +735,12 @@ func registerEditorCommands(app *App) {
 	})
 
 	reg.Register(command.Command{
+		ID: "lsp.warmUp", Title: i18n.Text("command.warmUpLanguageServer"),
+		Keywords: []string{"lsp", "warm", "preload", "load", "server"},
+		Handler:  app.WarmUpLanguageServer,
+	})
+
+	reg.Register(command.Command{
 		ID: "editor.goToTypeDefinition", Title: i18n.Text("command.goToTypeDefinition"),
 		Keywords: []string{"editor", "navigate", "jump"},
 		Handler:  func() { app.withEditorLSP(app.RequestTypeDefinition) },
