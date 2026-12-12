@@ -19,19 +19,29 @@ func ExtractCSharp(path string, content []byte) []Record {
 	// toUTF16 converts a rune column in the original source to UTF-16
 	// code units. Tokenizer columns are rune indexes (comment blanking
 	// preserves rune positions); records store UTF-16 so extracted and
-	// server-supplied symbols share one column unit.
+	// server-supplied symbols share one column unit. Prefix widths are
+	// cached per line so many records on one line stay linear.
+	prefixWidths := make(map[int][]int)
 	toUTF16 := func(line, runeCol int) int {
 		if line < 0 || line >= len(srcLines) {
 			return runeCol
 		}
-		rs := srcLines[line]
-		if runeCol > len(rs) {
-			runeCol = len(rs)
+		p, ok := prefixWidths[line]
+		if !ok {
+			rs := srcLines[line]
+			p = make([]int, len(rs)+1)
+			for i, r := range rs {
+				p[i+1] = p[i] + utf16Width(r)
+			}
+			prefixWidths[line] = p
 		}
 		if runeCol < 0 {
-			runeCol = 0
+			return 0
 		}
-		return utf16RunesWidth(rs[:runeCol])
+		if runeCol >= len(p) {
+			return p[len(p)-1]
+		}
+		return p[runeCol]
 	}
 	toks := tokenize(stripCommentsAndStrings([]rune(string(content))))
 	var records []Record
@@ -498,14 +508,6 @@ func utf16Width(r rune) int {
 		return 2
 	}
 	return 1
-}
-
-func utf16RunesWidth(r []rune) int {
-	w := 0
-	for _, c := range r {
-		w += utf16Width(c)
-	}
-	return w
 }
 
 func tokenize(r []rune) []token {

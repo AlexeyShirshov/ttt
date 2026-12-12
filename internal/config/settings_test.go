@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -15,13 +16,16 @@ func TestIdleTimeoutForSecBounds(t *testing.T) {
 	if _, ok := IdleTimeoutForSec(-1); ok {
 		t.Fatal("negative seconds accepted")
 	}
-	if _, ok := IdleTimeoutForSec(10_000_000_000); ok {
-		t.Fatal("overflowing seconds accepted")
-	}
-	sec := 10_000_000_000
-	s := LSPSettings{IdleTimeoutSec: &sec}
-	if got := s.IdleTimeout(); got != DefaultIdleTimeout {
-		t.Fatalf("IdleTimeout for overflowing value = %v, want default %v", got, DefaultIdleTimeout)
+	if strconv.IntSize == 64 {
+		big := int64(10_000_000_000)
+		if _, ok := IdleTimeoutForSec(int(big)); ok {
+			t.Fatal("overflowing seconds accepted")
+		}
+		sec := int(big)
+		s := LSPSettings{IdleTimeoutSec: &sec}
+		if got := s.IdleTimeout(); got != DefaultIdleTimeout {
+			t.Fatalf("IdleTimeout for overflowing value = %v, want default %v", got, DefaultIdleTimeout)
+		}
 	}
 	if d, ok := IdleTimeoutForSec(600); !ok || d != 600*time.Second {
 		t.Fatalf("IdleTimeoutForSec(600) = %v, %v", d, ok)

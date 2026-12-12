@@ -830,22 +830,13 @@ func (a *App) localImplementationItems(path string, line, col int) ([]widgets.Se
 		return nil, nil
 	}
 	locs := make([]lsp.Location, 0, len(records))
-	documents := make(map[string][]string)
 	for _, rec := range records {
-		lines, seen := documents[rec.Path]
-		if !seen {
-			lines = a.lspLines(rec.Path)
-			documents[rec.Path] = lines
-		}
-		text := ""
-		if rec.Line >= 0 && rec.Line < len(lines) {
-			text = lines[rec.Line]
-		}
+		// Record columns are stored in UTF-16 units already.
 		locs = append(locs, lsp.Location{
 			URI: FileURI(rec.Path),
 			Range: lsp.Range{
-				Start: lsp.Position{Line: rec.Line, Character: lsp.RuneToUTF16(text, rec.Col)},
-				End:   lsp.Position{Line: rec.EndLine, Character: lsp.RuneToUTF16(text, rec.EndCol)},
+				Start: lsp.Position{Line: rec.Line, Character: rec.Col},
+				End:   lsp.Position{Line: rec.EndLine, Character: rec.EndCol},
 			},
 		})
 	}

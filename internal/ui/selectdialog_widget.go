@@ -382,6 +382,9 @@ func (p *SelectDialogWidget) Render(surface Surface) {
 	if p.mode == paletteSymbolMode && p.symbolsLoading && len(p.Items) > 0 && boxW > 4 {
 		surface.SetCell(boxX+boxW-2, boxY+2, term.Cell{Ch: widgets.SpinnerRune(time.Since(p.loadingSince)), Style: term.StyleMuted})
 	}
+	if p.mode == paletteSymbolMode && p.symbolError != "" && len(p.Items) > 0 {
+		surface.DrawText(boxX+2, boxY+2, p.symbolError, contentRight-1, term.StyleDanger)
+	}
 	if p.mode == paletteHelpMode && p.helpQuery != "" && len(p.Items) == 0 && visibleItems > 0 {
 		y := boxY + 3
 		message := i18n.Format("selectdialog.noHelpEntriesMatch", i18n.Args{"query": fmt.Sprintf("%q", p.helpQuery)})

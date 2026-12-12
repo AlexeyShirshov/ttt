@@ -158,6 +158,10 @@ type workspaceSymbolSearchState struct {
 	langLabel    string
 	ext          string
 	currentQuery string
+	// answeredGeneration is the generation whose server reply (success
+	// or failure) has been applied; the index scan uses it to avoid
+	// publishing local results over a completed request.
+	answeredGeneration uint64
 }
 
 type symbolIndexResult struct {
@@ -330,7 +334,7 @@ func (a *App) startSymbolIndexScan(state *workspaceSymbolSearchState) {
 		// the server query for the current text is still pending: a
 		// scan finishing after the authoritative reply must not
 		// replace it with local matches.
-		if cur.currentQuery != "" && cur.cacheQuery != cur.currentQuery {
+		if cur.currentQuery != "" && cur.answeredGeneration != cur.generation {
 			if a.applyLocalSymbolResults(cur, cur.currentQuery) {
 				cur.palette.SetSymbolsLoading(true)
 			}
@@ -418,6 +422,7 @@ func (a *App) applyLiveWorkspaceSymbols(state *workspaceSymbolSearchState, resul
 	if a.symbolSearch != state || result.Generation != state.generation || a.Root.TopOverlayWidget() != state.palette {
 		return
 	}
+	state.answeredGeneration = result.Generation
 	state.palette.SetSymbolsLoading(false)
 	a.updateActivityTick()
 	if result.Err != nil {
