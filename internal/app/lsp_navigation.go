@@ -158,6 +158,7 @@ func (a *App) beginNavRequest() (uint64, context.Context) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	a.navCancel = cancel
+	a.navPopupAnsweredGen = 0
 	a.navRequestGen++
 	gen := a.navRequestGen
 	a.navRequestPending = true
@@ -186,19 +187,14 @@ func (a *App) finishNavRequest(gen uint64) bool {
 	return true
 }
 
-// cancelNavRequest abandons the in-flight request: the server work is
-// cancelled and its eventual reply is stale by generation. Used when a
-// local implementations popup is answered from before the reply lands.
-func (a *App) cancelNavRequest() {
-	if a.navCancel != nil {
-		a.navCancel()
-		a.navCancel = nil
-	}
-	a.navRequestGen++
-	if a.navRequestPending {
-		a.navRequestPending = false
-		a.syncNavRequestSegment()
-		a.updateActivityTick()
+// markNavAnswered records that the user already answered a local
+// preview (chose an entry or dismissed the popup). The server search
+// keeps running so the server stays warm and the loading segment keeps
+// spinning; its reply refreshes data silently instead of reopening UI
+// or stealing focus.
+func (a *App) markNavAnswered(gen uint64) {
+	if gen != 0 {
+		a.navPopupAnsweredGen = gen
 	}
 }
 
@@ -226,11 +222,18 @@ func (a *App) applyReferencesResult(v *ReferencesResult) bool {
 		a.StatusNotify(i18n.Text("status.noReferencesFound"))
 		return false
 	}
-	a.ShowReferences(v.Locations)
+	a.showReferences(v.Locations, v.Gen != a.navPopupAnsweredGen)
 	return true
 }
 
 func (a *App) ShowReferences(locs []lsp.Location) {
+	a.showReferences(locs, true)
+}
+
+// showReferences loads the panel; with focus=false it only refreshes the
+// (already answered) list in the background without stealing keyboard
+// focus from wherever the user jumped to.
+func (a *App) showReferences(locs []lsp.Location, focus bool) {
 	items := make([]ui.ReferenceItem, 0, len(locs))
 	documents := make(map[string][]string)
 	for _, loc := range locs {
@@ -256,9 +259,11 @@ func (a *App) ShowReferences(locs []lsp.Location) {
 	if !a.ContentSplit.ShowBottom {
 		a.ShowBottomPanel()
 	}
-	// Land keyboard focus in the list: arrows/PgUp/PgDn/Home/End walk it,
-	// Enter jumps (and refocuses the editor), Escape returns immediately.
-	a.Root.SetFocus(a.References)
+	if focus {
+		// Land keyboard focus in the list: arrows/PgUp/PgDn/Home/End walk
+		// it, Enter jumps (and refocuses the editor), Escape returns.
+		a.Root.SetFocus(a.References)
+	}
 }
 
 // applyLocationResultEvent applies a definition-family reply: jump on a
@@ -266,6 +271,11 @@ func (a *App) ShowReferences(locs []lsp.Location) {
 // the keypress was ignored.
 func (a *App) applyLocationResultEvent(v *LocationResult) bool {
 	if !a.finishNavRequest(v.Gen) {
+		return false
+	}
+	if v.Gen != 0 && v.Gen == a.navPopupAnsweredGen {
+		// Answered from the local popup already; the reply only
+		// served to warm the server. Discard it silently.
 		return false
 	}
 	// A local implementations popup for this request is already open:
@@ -311,19 +321,20 @@ type implementationTarget struct {
 
 // showImplementationPopup presents implementation targets in a wide
 // popup. Choosing one jumps to it through the same validated path as a
-// direct result and abandons the still-running server search; dismissing
-// it does the same, so a late reply never reopens the list.
+// direct result and marks the request answered: the server search keeps
+// running (segment still spinning, server warming) but its reply is
+// discarded instead of reopening the popup. Dismissing does the same.
 func (a *App) showImplementationPopup(gen uint64, items []widgets.SelectItem, targets []implementationTarget) {
 	a.navPopupGen = gen
 	a.showSelectDialogSized(i18n.Text("command.goToImplementation"), items, "", 90, func(id string) {
-		a.cancelNavRequest()
+		a.markNavAnswered(gen)
 		idx, err := strconv.Atoi(id)
 		if err != nil || idx < 0 || idx >= len(targets) {
 			return
 		}
 		a.applyLocationResultAt(targets[idx].path, targets[idx].loc)
 	}, nil, func() {
-		a.cancelNavRequest()
+		a.markNavAnswered(gen)
 	})
 }
 

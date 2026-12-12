@@ -126,6 +126,7 @@ type App struct {
 	navRequestStartedAt time.Time
 	navCancel           context.CancelFunc
 	navPopupGen         uint64
+	navPopupAnsweredGen uint64
 	// Cached C# workspace anchor for the status segment; recomputed only
 	// when the workspace root set changes.
 	anchorCacheKey      string
@@ -399,9 +400,12 @@ func (a *App) Init(screen *term.TcellScreen, renderer *render.Renderer, lspManag
 	}
 	a.Problems.OnNavigate = a.navigateToLocation
 	a.References.OnNavigate = func(file string, line, col int) {
-		// Jumping from the list settles the search: a still-running
-		// server reply must not reopen/replace the panel afterwards.
-		a.cancelNavRequest()
+		// The user already picked from the preview list: the pending
+		// server search keeps running (warming the server, segment
+		// still spinning) but its reply must not steal focus back.
+		if a.navRequestPending {
+			a.navPopupAnsweredGen = a.navRequestGen
+		}
 		a.navigateToLocation(file, line, col)
 	}
 	a.EditorGroup.Editor.OnChange = func() {
