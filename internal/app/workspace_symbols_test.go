@@ -2,6 +2,7 @@ package app
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -678,6 +679,44 @@ func TestApplyLocationResultEventListsMultipleImplementations(t *testing.T) {
 	}
 	if targets[0].path != "/work/ImplA.cs" || targets[1].loc.Range.Start.Line != 7 {
 		t.Fatalf("targets = %+v, want server order preserved with validated paths", targets)
+	}
+}
+
+// Implementations are also derivable instantly from the persistent text
+// index (direct and transitive base lists), ahead of the server reply.
+func TestLocalImplementationItemsFromIndex(t *testing.T) {
+	a := prepareListenTestApp(t)
+	root := t.TempDir()
+	write := func(name, body string) string {
+		path := filepath.Join(root, name)
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	ifacePath := write("IService.cs", "namespace N;\npublic interface IService { }\n")
+	write("Impl.cs", "namespace N;\npublic sealed class Service : IService { }\n"+
+		"public abstract class BaseService : IService { }\n"+
+		"public sealed class DerivedService : BaseService { }\n")
+
+	a.Workspace = workspace.New([]string{root})
+	store := symbolindex.NewStore()
+	if _, err := symbolindex.Scan(context.Background(), []string{root}, store); err != nil {
+		t.Fatal(err)
+	}
+	a.symbolStore = store
+	a.symbolIndexKey = symbolIndexRootsKey([]string{root})
+
+	// Line 1 (0-based), inside "IService" (starts at column 17).
+	items, targets := a.localImplementationItems(ifacePath, 1, 19)
+	if len(items) != 3 || len(targets) != 3 {
+		t.Fatalf("items = %d targets = %d, want Service/BaseService/DerivedService", len(items), len(targets))
+	}
+	labels := items[0].Label + items[1].Label + items[2].Label
+	for _, want := range []string{"Service", "BaseService", "DerivedService"} {
+		if !strings.Contains(labels, want) {
+			t.Errorf("labels %q missing %q", labels, want)
+		}
 	}
 }
 

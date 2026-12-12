@@ -12,6 +12,7 @@ import (
 
 	"github.com/eugenioenko/ttt/internal/i18n"
 	"github.com/eugenioenko/ttt/internal/lsp"
+	"github.com/eugenioenko/ttt/internal/symbolindex"
 	"github.com/eugenioenko/ttt/internal/ui"
 	"github.com/eugenioenko/ttt/internal/widgets"
 
@@ -46,6 +47,9 @@ func (a *App) RequestRename(path, lang string, line, col int, newName string) {
 }
 
 func (a *App) RequestReferences(path, lang string, line, col int) {
+	if a.Root.HasModalOverlay() {
+		return
+	}
 	serverKey, _, ok := a.lspResolve(path, lang)
 	if !ok {
 		if lang != "" {
@@ -113,6 +117,22 @@ func (a *App) finishNavRequest(gen uint64) bool {
 	return true
 }
 
+// cancelNavRequest abandons the in-flight request: the server work is
+// cancelled and its eventual reply is stale by generation. Used when a
+// local implementations popup is answered from before the reply lands.
+func (a *App) cancelNavRequest() {
+	if a.navCancel != nil {
+		a.navCancel()
+		a.navCancel = nil
+	}
+	a.navRequestGen++
+	if a.navRequestPending {
+		a.navRequestPending = false
+		a.syncNavRequestSegment()
+		a.updateActivityTick()
+	}
+}
+
 // applyReferencesResult applies a find-references reply: open the panel
 // on locations, otherwise say so — an empty or failed reply must not
 // leave the panel's previous contents looking like the answer.
@@ -170,11 +190,20 @@ func (a *App) applyLocationResultEvent(v *LocationResult) bool {
 	if !a.finishNavRequest(v.Gen) {
 		return false
 	}
+	// A local implementations popup for this request is already open:
+	// a failed/empty server reply keeps it, an authoritative one
+	// replaces it instead of stacking a second popup.
+	localOpen := v.Gen != 0 && a.navPopupGen == v.Gen && a.Root.HasModalOverlay()
 	if v.Err != nil {
-		a.StatusWarn(lsp.SanitizeLSPText(v.Err.Error(), maxWorkspaceSymbolErrorRunes))
+		if !localOpen {
+			a.StatusWarn(lsp.SanitizeLSPText(v.Err.Error(), maxWorkspaceSymbolErrorRunes))
+		}
 		return false
 	}
 	if len(v.Locations) == 0 {
+		if localOpen {
+			return false
+		}
 		switch v.Method {
 		case "textDocument/implementation":
 			a.StatusNotify(i18n.Text("status.noImplementationFound"))
@@ -185,10 +214,13 @@ func (a *App) applyLocationResultEvent(v *LocationResult) bool {
 		}
 		return false
 	}
+	if localOpen {
+		a.DismissDialog()
+	}
 	// Several implementations: offer the list in a popup instead of
 	// jumping to whichever the server happened to return first.
 	if v.Method == "textDocument/implementation" && len(v.Locations) > 1 {
-		a.showImplementationList(v.Locations)
+		a.showImplementationList(v.Locations, v.Gen)
 		return true
 	}
 	return a.applyLocationResult(v.Locations[0])
@@ -199,21 +231,74 @@ type implementationTarget struct {
 	loc  lsp.Location
 }
 
-// showImplementationList presents every implementation in a popup;
-// choosing one jumps to it through the same validated path as a direct
-// result.
-func (a *App) showImplementationList(locs []lsp.Location) {
-	items, targets := a.implementationItems(locs)
-	if len(items) == 0 {
-		return
-	}
-	a.ShowSelectDialog(i18n.Text("command.goToImplementation"), items, func(id string) {
+// showImplementationPopup presents implementation targets in a wide
+// popup. Choosing one jumps to it through the same validated path as a
+// direct result and abandons the still-running server search; dismissing
+// it does the same, so a late reply never reopens the list.
+func (a *App) showImplementationPopup(gen uint64, items []widgets.SelectItem, targets []implementationTarget) {
+	a.navPopupGen = gen
+	a.showSelectDialogSized(i18n.Text("command.goToImplementation"), items, "", 90, func(id string) {
+		a.cancelNavRequest()
 		idx, err := strconv.Atoi(id)
 		if err != nil || idx < 0 || idx >= len(targets) {
 			return
 		}
 		a.applyLocationResultAt(targets[idx].path, targets[idx].loc)
-	}, nil)
+	}, nil, func() {
+		a.cancelNavRequest()
+	})
+}
+
+// showImplementationList presents every implementation in a popup;
+// choosing one jumps to it through the same validated path as a direct
+// result.
+func (a *App) showImplementationList(locs []lsp.Location, gen uint64) {
+	items, targets := a.implementationItems(locs)
+	if len(items) == 0 {
+		return
+	}
+	a.showImplementationPopup(gen, items, targets)
+}
+
+// localImplementationItems derives implementations from the persistent
+// text index (base lists, transitively) for the identifier at the
+// position — instant, where the server's first cold search for a symbol
+// can take minutes building semantic models. The server query still
+// runs and its reply replaces this list when it lands. col is a UTF-16
+// column, as in requestLocation.
+func (a *App) localImplementationItems(path string, line, col int) ([]widgets.SelectItem, []implementationTarget) {
+	if a.symbolStore == nil || a.Workspace == nil || a.symbolIndexKey != symbolIndexRootsKey(a.Workspace.Paths()) {
+		return nil, nil
+	}
+	name := identifierAt(a.lspLines(path), lsp.Position{Line: line, Character: col})
+	if name == "" {
+		return nil, nil
+	}
+	records := symbolindex.Implementations(a.symbolStore.Records(), name)
+	if len(records) == 0 {
+		return nil, nil
+	}
+	locs := make([]lsp.Location, 0, len(records))
+	documents := make(map[string][]string)
+	for _, rec := range records {
+		lines, seen := documents[rec.Path]
+		if !seen {
+			lines = a.lspLines(rec.Path)
+			documents[rec.Path] = lines
+		}
+		text := ""
+		if rec.Line >= 0 && rec.Line < len(lines) {
+			text = lines[rec.Line]
+		}
+		locs = append(locs, lsp.Location{
+			URI: FileURI(rec.Path),
+			Range: lsp.Range{
+				Start: lsp.Position{Line: rec.Line, Character: lsp.RuneToUTF16(text, rec.Col)},
+				End:   lsp.Position{Line: rec.EndLine, Character: lsp.RuneToUTF16(text, rec.EndCol)},
+			},
+		})
+	}
+	return a.implementationItems(locs)
 }
 
 func (a *App) implementationItems(locs []lsp.Location) ([]widgets.SelectItem, []implementationTarget) {
@@ -308,6 +393,9 @@ func (a *App) RequestTypeDefinition(path, lang string, line, col int) {
 }
 
 func (a *App) requestLocation(method, path, lang string, line, col int) {
+	if a.Root.HasModalOverlay() {
+		return
+	}
 	serverKey, _, ok := a.lspResolve(path, lang)
 	if !ok {
 		if lang != "" {
@@ -318,6 +406,11 @@ func (a *App) requestLocation(method, path, lang string, line, col int) {
 	col = a.lspColumn(path, line, col)
 	workDir := a.lspWorkDirFor(path, lang)
 	gen, ctx := a.beginNavRequest()
+	if method == "textDocument/implementation" {
+		if items, targets := a.localImplementationItems(path, line, col); len(items) > 1 {
+			a.showImplementationPopup(gen, items, targets)
+		}
+	}
 	go func() {
 		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
 		if err != nil {

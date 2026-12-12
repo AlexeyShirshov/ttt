@@ -125,7 +125,7 @@ func (s *SelectWidget) Height() int {
 	if s.Config.ShowDivider {
 		h += 2
 	}
-	max := 11
+	max := 21
 	if h > max {
 		h = max
 	}
@@ -522,7 +522,7 @@ func (s *SelectWidget) handleKey(ev *tcell.EventKey) EventResult {
 	// A collapsed select opens on Up/Down/Enter before it starts navigating.
 	if s.Config.Collapsible && !s.open {
 		switch ev.Key() {
-		case tcell.KeyUp, tcell.KeyDown, tcell.KeyEnter:
+		case tcell.KeyUp, tcell.KeyDown, tcell.KeyEnter, tcell.KeyPgDn:
 			s.setOpen(true)
 			return EventConsumed
 		}
@@ -542,6 +542,44 @@ func (s *SelectWidget) handleKey(ev *tcell.EventKey) EventResult {
 			s.ensureVisible(s.visibleListH())
 			s.notifyChange()
 		}
+		return EventConsumed
+	case tcell.KeyPgUp:
+		if s.Config.Collapsible && !s.open {
+			return s.input.HandleEvent(ev)
+		}
+		s.selected -= s.pageSize()
+		if s.selected < 0 {
+			s.selected = 0
+		}
+		s.ensureVisible(s.visibleListH())
+		s.notifyChange()
+		return EventConsumed
+	case tcell.KeyPgDn:
+		if s.Config.Collapsible && !s.open {
+			return s.input.HandleEvent(ev)
+		}
+		s.selected += s.pageSize()
+		if s.selected > len(s.filtered)-1 {
+			s.selected = max(0, len(s.filtered)-1)
+		}
+		s.ensureVisible(s.visibleListH())
+		s.notifyChange()
+		return EventConsumed
+	case tcell.KeyHome:
+		if s.Config.Collapsible && !s.open {
+			return s.input.HandleEvent(ev)
+		}
+		s.selected = 0
+		s.ensureVisible(s.visibleListH())
+		s.notifyChange()
+		return EventConsumed
+	case tcell.KeyEnd:
+		if s.Config.Collapsible && !s.open {
+			return s.input.HandleEvent(ev)
+		}
+		s.selected = max(0, len(s.filtered)-1)
+		s.ensureVisible(s.visibleListH())
+		s.notifyChange()
 		return EventConsumed
 	case tcell.KeyEnter:
 		if s.selected >= 0 && s.selected < len(s.filtered) {
@@ -639,6 +677,13 @@ func (s *SelectWidget) handleMouse(ev *tcell.EventMouse) EventResult {
 		}
 	}
 	return EventIgnored
+}
+
+func (s *SelectWidget) pageSize() int {
+	if h := s.visibleListH(); h > 0 {
+		return h
+	}
+	return 1
 }
 
 func (s *SelectWidget) notifyChange() {

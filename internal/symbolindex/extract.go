@@ -22,6 +22,7 @@ func ExtractCSharp(path string, content []byte) []Record {
 	var pendingKind int
 	var pendingTok token
 	var pendingEnum bool
+	var pendingBases []string
 	hasPending := false
 	braceDepth, bracketDepth, parenDepth, angleDepth := 0, 0, 0, 0
 	headerStart := 0
@@ -83,6 +84,104 @@ func ExtractCSharp(path string, content []byte) []Record {
 	declaratorNameOK := func(ni int) bool {
 		return ni > headerStart || (ni == headerStart && ni > 0 && toks[ni-1].text == ",")
 	}
+	// parseBases returns the simple names in a type declaration's base
+	// list (`: IFoo, NS.Bar<T>` -> [IFoo Bar]) scanning from the token
+	// after the type name, or nil when there is no base list.
+	parseBases := func(from int) []string {
+		angle, paren := 0, 0
+		colon := -1
+		for i := from; i < len(toks); i++ {
+			switch toks[i].text {
+			case "<":
+				angle++
+			case ">":
+				if angle > 0 {
+					angle--
+				}
+			case "(":
+				paren++
+			case ")":
+				if paren > 0 {
+					paren--
+				}
+			case ":", "{", ";", "=":
+				if angle == 0 && paren == 0 {
+					if toks[i].text == ":" {
+						colon = i
+					} else {
+						return nil
+					}
+				}
+			case "where":
+				if angle == 0 && paren == 0 {
+					return nil
+				}
+			}
+			if colon >= 0 {
+				break
+			}
+		}
+		if colon < 0 {
+			return nil
+		}
+		var bases []string
+		angle, paren = 0, 0
+		skipParens := false
+		last := ""
+		flush := func() {
+			if last != "" {
+				bases = append(bases, last)
+				last = ""
+			}
+		}
+		for i := colon + 1; i < len(toks); i++ {
+			tk := toks[i]
+			if skipParens {
+				switch tk.text {
+				case "(":
+					paren++
+				case ")":
+					paren--
+					if paren == 0 {
+						skipParens = false
+					}
+				}
+				continue
+			}
+			switch tk.text {
+			case "<":
+				angle++
+			case ">":
+				if angle > 0 {
+					angle--
+				}
+			case "(":
+				flush()
+				skipParens = true
+				paren = 1
+			case ",":
+				if angle == 0 {
+					flush()
+				}
+			case "{", ";":
+				if angle == 0 {
+					flush()
+					return bases
+				}
+			case "where":
+				if angle == 0 {
+					flush()
+					return bases
+				}
+			default:
+				if tk.ident && angle == 0 {
+					last = tk.text
+				}
+			}
+		}
+		flush()
+		return bases
+	}
 
 	for i := 0; i < len(toks); i++ {
 		tok := toks[i]
@@ -112,8 +211,10 @@ func ExtractCSharp(path string, content []byte) []Record {
 		case "{":
 			if hasPending && parenDepth == 0 {
 				add(pendingTok, pendingName, pendingKind, containerName())
+				records[len(records)-1].Bases = pendingBases
 				stack = append(stack, typeCtx{name: pendingName, kind: pendingKind, depth: braceDepth + 1, enum: pendingEnum})
 				hasPending = false
+				pendingBases = nil
 			} else if len(stack) > 0 && atTypeLevel() && parenDepth == 0 && bracketDepth == 0 && !recorded {
 				if i > headerStart && toks[i-1].ident && !headerHas(headerStart, i, "=") && !headerHas(headerStart, i, "(") {
 					kind := memberKind(i, KindProperty)
@@ -192,6 +293,7 @@ func ExtractCSharp(path string, content []byte) []Record {
 			}
 			if j < len(toks) && toks[j].ident {
 				pendingName, pendingKind, pendingTok, pendingEnum, hasPending = toks[j].text, kind, toks[j], tok.text == "enum", true
+				pendingBases = parseBases(j + 1)
 				i = j
 			}
 			continue
@@ -210,7 +312,9 @@ func ExtractCSharp(path string, content []byte) []Record {
 		if tok.text == ";" && hasPending && parenDepth == 0 {
 			// Bodyless type declaration (delegate, positional record).
 			add(pendingTok, pendingName, pendingKind, containerName())
+			records[len(records)-1].Bases = pendingBases
 			hasPending = false
+			pendingBases = nil
 			headerStart = i + 1
 			recorded = false
 			angleDepth = 0
