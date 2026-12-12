@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 
 	"github.com/eugenioenko/ttt/internal/i18n"
+	"github.com/eugenioenko/ttt/internal/icons"
 	"github.com/eugenioenko/ttt/internal/term"
 	"github.com/gdamore/tcell/v3"
 )
@@ -18,12 +19,14 @@ type ReferenceItem struct {
 
 type ReferencesWidget struct {
 	BaseWidget
-	Items      []ReferenceItem
-	selected   int
-	scrollTop  int
-	viewH      int
-	scrollbar  Scrollbar
-	OnNavigate func(file string, line, col int)
+	Items       []ReferenceItem
+	selected    int
+	scrollTop   int
+	viewH       int
+	scrollbar   Scrollbar
+	local       bool
+	sourceLabel string
+	OnNavigate  func(file string, line, col int)
 }
 
 func NewReferencesWidget() *ReferencesWidget {
@@ -38,6 +41,45 @@ func (r *ReferencesWidget) SetItems(items []ReferenceItem) {
 	r.scrollTop = 0
 }
 
+// SetLocalPreview marks the items as a local preview (index/ripgrep)
+// awaiting the authoritative server reply; the panel shows a header
+// row naming it until the server list replaces these.
+func (r *ReferencesWidget) SetLocalPreview(local bool) {
+	r.local = local
+}
+
+// IsLocalPreview reports whether the shown items are a local preview.
+func (r *ReferencesWidget) IsLocalPreview() bool {
+	return r.local
+}
+
+// SetServerLabel marks the items as authoritative server results with a
+// provenance label (e.g. "C# — server results") shown in the header row
+// instead of the local-preview mark.
+func (r *ReferencesWidget) SetServerLabel(label string) {
+	r.sourceLabel = label
+}
+
+// SourceLabel returns the server provenance label, or "".
+func (r *ReferencesWidget) SourceLabel() string {
+	return r.sourceLabel
+}
+
+func (r *ReferencesWidget) headerRows() int {
+	if len(r.Items) > 0 && (r.local || r.sourceLabel != "") {
+		return 1
+	}
+	return 0
+}
+
+func (r *ReferencesWidget) listHeight() int {
+	h := r.viewH - r.headerRows()
+	if h < 1 {
+		return 1
+	}
+	return h
+}
+
 func (r *ReferencesWidget) Render(surface Surface) {
 	w, h := surface.Size()
 	r.viewH = h
@@ -48,18 +90,27 @@ func (r *ReferencesWidget) Render(surface Surface) {
 		return
 	}
 
+	listH := r.listHeight()
+	if r.headerRows() > 0 {
+		if r.local {
+			surface.DrawText(1, 0, string(icons.Rune(icons.Grep))+" "+i18n.Text("references.localPreview"), w, term.StyleMuted)
+		} else {
+			surface.DrawText(1, 0, r.sourceLabel, w, term.StyleMuted)
+		}
+	}
+
 	if r.scrollTop > r.selected {
 		r.scrollTop = r.selected
 	}
-	if r.selected >= r.scrollTop+h {
-		r.scrollTop = r.selected - h + 1
+	if r.selected >= r.scrollTop+listH {
+		r.scrollTop = r.selected - listH + 1
 	}
-	if maxTop := max(0, len(r.Items)-h); r.scrollTop > maxTop {
+	if maxTop := max(0, len(r.Items)-listH); r.scrollTop > maxTop {
 		r.scrollTop = maxTop
 	}
 
-	for y := 0; y < h; y++ {
-		idx := r.scrollTop + y
+	for y := r.headerRows(); y < h; y++ {
+		idx := r.scrollTop + (y - r.headerRows())
 		if idx >= len(r.Items) {
 			break
 		}
@@ -88,14 +139,14 @@ func (r *ReferencesWidget) Render(surface Surface) {
 		}
 	}
 
-	if len(r.Items) > h {
+	if len(r.Items) > listH {
 		rect := r.GetRect()
 		r.scrollbar.X = rect.X + w - 1
-		r.scrollbar.Y = rect.Y
-		r.scrollbar.Height = h
+		r.scrollbar.Y = rect.Y + r.headerRows()
+		r.scrollbar.Height = listH
 		r.scrollbar.TotalItems = len(r.Items)
 		r.scrollbar.TopItem = r.scrollTop
-		r.scrollbar.Render(surface, w-1, 0)
+		r.scrollbar.Render(surface, w-1, r.headerRows())
 	}
 }
 
@@ -144,7 +195,7 @@ func (r *ReferencesWidget) HandleEvent(ev tcell.Event) EventResult {
 		btn := tev.Buttons()
 		_, my := tev.Position()
 		rect := r.GetRect()
-		row := my - rect.Y
+		row := my - rect.Y - r.headerRows()
 		idx := r.scrollTop + row
 		if btn&tcell.Button1 != 0 && idx >= 0 && idx < len(r.Items) {
 			r.selected = idx
@@ -172,7 +223,7 @@ func (r *ReferencesWidget) HandleEvent(ev tcell.Event) EventResult {
 
 func (r *ReferencesWidget) pageSize() int {
 	if r.viewH > 0 {
-		return r.viewH
+		return r.listHeight()
 	}
 	return 10
 }
@@ -183,11 +234,12 @@ func (r *ReferencesWidget) keepSelectedVisible() {
 	if r.viewH <= 0 || len(r.Items) == 0 {
 		return
 	}
+	listH := r.listHeight()
 	if r.selected < r.scrollTop {
 		r.selected = r.scrollTop
 	}
-	if r.selected >= r.scrollTop+r.viewH {
-		r.selected = r.scrollTop + r.viewH - 1
+	if r.selected >= r.scrollTop+listH {
+		r.selected = r.scrollTop + listH - 1
 	}
 	r.selected = min(max(r.selected, 0), len(r.Items)-1)
 }

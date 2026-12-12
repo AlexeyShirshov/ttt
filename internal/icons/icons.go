@@ -26,6 +26,7 @@ const (
 	Commit            Name = "commit"
 	Lock              Name = "lock"
 	Pinned            Name = "pinned"
+	Grep              Name = "grep"
 
 	MergeUnchecked Name = "merge-unchecked"
 	MergeChecked   Name = "merge-checked"
@@ -102,6 +103,7 @@ var table = map[Name]glyphs{
 	Commit:            {Plain: "●", Nerd: "\ueafc"},
 	Lock:              {Plain: "⚿", Nerd: ""},
 	Pinned:            {Plain: "♦", Nerd: ""},
+	Grep:              {Plain: "⌕", Nerd: "⌕"},
 
 	ChevronRight: {Plain: string(PlainChevronRight), Nerd: ""},
 	ChevronLeft:  {Plain: string(PlainChevronLeft), Nerd: ""},

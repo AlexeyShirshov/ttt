@@ -14,6 +14,7 @@ type LocationResult struct {
 	Method    string
 	Err       error
 	Gen       uint64
+	Lang      string
 }
 
 // WarmupResult completes a background server warm-up request: it only
@@ -56,6 +57,7 @@ type ReferencesResult struct {
 	Locations []lsp.Location
 	Err       error
 	Gen       uint64
+	Lang      string
 	// Local marks a ripgrep-derived preview shown while the authoritative
 	// server reply is still in flight.
 	Local bool
