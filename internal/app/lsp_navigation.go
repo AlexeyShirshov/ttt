@@ -165,6 +165,12 @@ func (a *App) applyLocationResultEvent(v *LocationResult) bool {
 		}
 		return false
 	}
+	// Several implementations: list them (in the references panel) instead
+	// of jumping to whichever the server happened to return first.
+	if v.Method == "textDocument/implementation" && len(v.Locations) > 1 {
+		a.ShowReferences(v.Locations)
+		return true
+	}
 	return a.applyLocationResult(v.Locations[0])
 }
 

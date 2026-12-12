@@ -643,6 +643,35 @@ func TestApplyLocationResultEventReportsEmptyAndError(t *testing.T) {
 	}
 }
 
+// Several implementations are listed in the references panel instead of
+// jumping to whichever location the server returned first.
+func TestApplyLocationResultEventListsMultipleImplementations(t *testing.T) {
+	a := prepareListenTestApp(t)
+	loc := func(uri string, line int) lsp.Location {
+		return lsp.Location{URI: uri, Range: lsp.Range{
+			Start: lsp.Position{Line: line, Character: 0},
+			End:   lsp.Position{Line: line, Character: 1},
+		}}
+	}
+
+	gen := a.beginNavRequest()
+	if !a.applyLocationResultEvent(&LocationResult{
+		Method: "textDocument/implementation", Gen: gen,
+		Locations: []lsp.Location{loc("file:///work/ImplA.cs", 3), loc("file:///work/ImplB.cs", 7)},
+	}) {
+		t.Fatal("multiple implementations were not handled")
+	}
+	if a.navRequestPending {
+		t.Fatal("pending request not cleared")
+	}
+	if got := len(a.References.Items); got != 2 {
+		t.Fatalf("reference items = %d, want both implementations listed", got)
+	}
+	if a.BottomPanel.ActivePanel != "references" {
+		t.Fatalf("active panel = %q, want references", a.BottomPanel.ActivePanel)
+	}
+}
+
 // The status bar shows the in-flight definition request from the press
 // until its result lands; a stale (superseded) result neither jumps nor
 // clears the newer request's indicator.

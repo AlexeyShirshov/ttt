@@ -94,6 +94,10 @@ type SelectDialogWidget struct {
 	visibleItems int
 	showScroll   bool
 	scrollbar    Scrollbar
+	hoverRow     bool
+	hoverIdx     int
+	hoverX       int
+	hoverY       int
 }
 
 func NewSelectDialogWidget(commands []command.Command) *SelectDialogWidget {
@@ -134,6 +138,7 @@ func (p *SelectDialogWidget) SetSymbols(items []PaletteItem) {
 		return
 	}
 	p.Items = items
+	p.hoverRow = false
 	p.symbolsLoading = false
 	p.loadingSince = time.Time{}
 	p.symbolError = ""
@@ -308,6 +313,7 @@ func (p *SelectDialogWidget) Render(surface Surface) {
 		p.scrollbar.Y = boxY + 3
 	}
 
+	hoverTip := ""
 	for i := 0; i < visibleItems && p.scrollOffset+i < len(p.Items); i++ {
 		y := boxY + 3 + i
 		idx := p.scrollOffset + i
@@ -319,7 +325,9 @@ func (p *SelectDialogWidget) Render(surface Surface) {
 		}
 
 		surface.ClearRect(boxX+1, y, contentRight-boxX-1, 1, style)
-		p.renderItemRow(surface, y, contentRight, item, style, idx == p.Selected)
+		if tip := p.renderItemRow(surface, y, contentRight, item, style, idx == p.Selected); idx == p.hoverIdx {
+			hoverTip = tip
+		}
 	}
 	if p.mode == paletteFileMode && p.filesLoading && visibleItems > 0 {
 		surface.DrawText(boxX+2, boxY+3, i18n.Text("general.loading"), contentRight-1, term.StyleMuted)
@@ -364,9 +372,61 @@ func (p *SelectDialogWidget) Render(surface Surface) {
 			surface.DrawText(boxX+2, detailY, i18n.Text("selectdialog.tryForAllCommands"), boxX+boxW-2, term.StyleMuted)
 		}
 	}
+
+	if p.hoverRow && hoverTip != "" {
+		p.drawHoverTip(surface, hoverTip, b)
+	}
 }
 
-func (p *SelectDialogWidget) renderItemRow(surface Surface, y, contentRight int, item PaletteItem, style term.Style, selected bool) {
+// trackHover records the result row under a mouse-motion position (or
+// clears it when the cursor is not over a row).
+func (p *SelectDialogWidget) trackHover(mx, my int) {
+	p.hoverRow = false
+	itemsStartY := p.boxY + 3
+	if p.visibleItems > 0 && my >= itemsStartY && my < itemsStartY+p.visibleItems {
+		idx := p.scrollOffset + (my - itemsStartY)
+		if idx >= 0 && idx < len(p.Items) {
+			p.hoverRow = true
+			p.hoverIdx = idx
+			p.hoverX = mx
+			p.hoverY = my
+		}
+	}
+}
+
+// drawHoverTip shows the hovered row's full text when the row itself had
+// to truncate it (a long symbol path), anchored at the mouse position.
+func (p *SelectDialogWidget) drawHoverTip(surface Surface, tip string, b term.BorderSet) {
+	sw, sh := surface.Size()
+	if sw < 8 || sh < 4 {
+		return
+	}
+	if w := textwidth.String(tip) + 4; w > sw-2 {
+		tip = TruncateLeft(tip, sw-4)
+	}
+	w := textwidth.String(tip) + 4
+	x := p.hoverX + 2
+	if x+w > sw {
+		x = p.hoverX - w - 1
+	}
+	if x < 0 {
+		x = 0
+	}
+	y := p.hoverY + 1
+	if y+3 > sh {
+		y = p.hoverY - 3
+	}
+	if y < 0 {
+		y = 0
+	}
+	surface.DrawBorder(x, y, w, 3, b, term.StyleBorder)
+	surface.ClearRect(x+1, y+1, w-2, 1, term.StylePaletteItem)
+	surface.DrawText(x+2, y+1, tip, x+w-2, term.StylePaletteItem)
+}
+
+// renderItemRow draws one result row and returns the text hidden by
+// truncation (label and/or detail), or "" when the row fits entirely.
+func (p *SelectDialogWidget) renderItemRow(surface Surface, y, contentRight int, item PaletteItem, style term.Style, selected bool) string {
 	detail := item.Detail
 	detailStyle := term.StyleMuted
 	if selected {
@@ -382,7 +442,7 @@ func (p *SelectDialogWidget) renderItemRow(surface Surface, y, contentRight int,
 		if detailX > p.boxX+4 {
 			surface.DrawText(p.boxX+2, y, item.Label, detailX-2, style)
 			surface.DrawText(detailX, y, detail, contentRight-1, detailStyle)
-			return
+			return ""
 		}
 	}
 
@@ -392,18 +452,33 @@ func (p *SelectDialogWidget) renderItemRow(surface Surface, y, contentRight int,
 			mode: p.Icons, path: item.ID, bgStyle: style, selected: selected,
 		})
 	}
+	labelTruncated := textwidth.String(item.Label) > contentRight-1-labelX
 	labelEnd := surface.DrawText(labelX, y, item.Label, contentRight-1, style)
+	tooltip := ""
+	if labelTruncated {
+		tooltip = item.Label
+	}
 	if detail == "" {
-		return
+		return tooltip
 	}
 	availStart := labelEnd + 3
 	availW := contentRight - 1 - availStart
 	if availW <= 0 {
-		return
+		if tooltip != "" {
+			tooltip += "  "
+		}
+		return tooltip + detail
+	}
+	if textwidth.String(detail) > availW {
+		if tooltip != "" {
+			tooltip += "  "
+		}
+		tooltip += detail
 	}
 	detail = TruncateLeft(detail, availW)
 	detailX := contentRight - 1 - textwidth.String(detail)
 	surface.DrawText(detailX, y, detail, contentRight-1, detailStyle)
+	return tooltip
 }
 
 // TruncateLeft keeps the end of s within availW columns, marking the cut with "…".
@@ -455,6 +530,12 @@ func (p *SelectDialogWidget) HandleEvent(ev tcell.Event) EventResult {
 				return EventCaptured
 			}
 		}
+
+		if btn == tcell.ButtonNone {
+			p.trackHover(mx, my)
+			return EventConsumed
+		}
+		p.hoverRow = false
 
 		if btn&tcell.WheelUp != 0 {
 			if p.Selected > 0 {
