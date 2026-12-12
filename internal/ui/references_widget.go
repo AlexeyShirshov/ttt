@@ -155,6 +155,23 @@ func (r *ReferencesWidget) Render(surface Surface) {
 	}
 }
 
+func (r *ReferencesWidget) OwnsPointerCapture() bool {
+	return r.scrollbar.IsDragging()
+}
+
+func (r *ReferencesWidget) CancelPointerCapture() bool {
+	if !r.scrollbar.dragging {
+		return false
+	}
+	r.scrollbar.dragging = false
+	r.scrollbar.onMark = false
+	return true
+}
+
+func (r *ReferencesWidget) InvalidatePointerInteraction() bool {
+	return r.CancelPointerCapture()
+}
+
 func (r *ReferencesWidget) HandleEvent(ev tcell.Event) EventResult {
 	switch tev := ev.(type) {
 	case *tcell.EventKey:
@@ -192,10 +209,13 @@ func (r *ReferencesWidget) HandleEvent(ev tcell.Event) EventResult {
 		if newTop, consumed := r.scrollbar.HandleEvent(ev); consumed {
 			r.scrollTop = newTop
 			r.keepSelectedVisible()
+			if r.scrollbar.IsDragging() {
+				return EventCaptured
+			}
 			return EventConsumed
 		}
 		if r.scrollbar.IsDragging() {
-			return EventConsumed
+			return EventCaptured
 		}
 		btn := tev.Buttons()
 		_, my := tev.Position()

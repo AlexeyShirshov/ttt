@@ -27,6 +27,13 @@ import (
 	"github.com/eugenioenko/ttt/internal/workspace"
 )
 
+// testFileURI builds a platform-valid file URI under the OS temp dir
+// (a literal file:///a.go has no drive letter and is rejected by
+// FilePathFromURI on Windows).
+func testFileURI(parts ...string) string {
+	return lsp.FileURI(filepath.Join(append([]string{os.TempDir()}, parts...)...))
+}
+
 func workspaceSymbol(name, uri string, start, end lsp.Position) lsp.WorkspaceSymbol {
 	return lsp.WorkspaceSymbol{
 		Name:     name,
@@ -40,11 +47,11 @@ func TestWorkspaceSymbolPickerFiltersInvalidTargetsAndPositions(t *testing.T) {
 	symbols := []lsp.WorkspaceSymbol{
 		workspaceSymbol("evilScheme", "https://example.com/a.go", zero, zero),
 		workspaceSymbol("evilHost", "file://./a.go", zero, zero),
-		workspaceSymbol("badPosition", "file:///a.go", lsp.Position{Line: -1}, zero),
-		workspaceSymbol("badRange", "file:///a.go", lsp.Position{Line: 3, Character: 5}, lsp.Position{Line: 3, Character: 4}),
-		workspaceSymbol(string(rune(0x1b))+string(rune(7)), "file:///a.go", zero, zero),
-		workspaceSymbol("zeroSym", "file:///outside/zero.go", zero, zero),
-		workspaceSymbol("externalSym", "file:///outside/ext.go", lsp.Position{Line: 2, Character: 9}, lsp.Position{Line: 2, Character: 19}),
+		workspaceSymbol("badPosition", testFileURI("a.go"), lsp.Position{Line: -1}, zero),
+		workspaceSymbol("badRange", testFileURI("a.go"), lsp.Position{Line: 3, Character: 5}, lsp.Position{Line: 3, Character: 4}),
+		workspaceSymbol(string(rune(0x1b))+string(rune(7)), testFileURI("a.go"), zero, zero),
+		workspaceSymbol("zeroSym", testFileURI("outside", "zero.go"), zero, zero),
+		workspaceSymbol("externalSym", testFileURI("outside", "ext.go"), lsp.Position{Line: 2, Character: 9}, lsp.Position{Line: 2, Character: 19}),
 	}
 	items, shown := a.workspaceSymbolPicker(symbols)
 	if len(items) != 2 || len(shown) != 2 {
@@ -71,7 +78,7 @@ func TestWorkspaceSymbolPickerSanitizesLabels(t *testing.T) {
 	nl := string(rune(10))
 	name := "sym" + esc + "[31mred" + nl + "next"
 	items, shown := a.workspaceSymbolPicker([]lsp.WorkspaceSymbol{
-		workspaceSymbol(name, "file:///a.go", lsp.Position{Line: 1, Character: 2}, lsp.Position{Line: 1, Character: 3}),
+		workspaceSymbol(name, testFileURI("a.go"), lsp.Position{Line: 1, Character: 2}, lsp.Position{Line: 1, Character: 3}),
 	})
 	if len(items) != 1 {
 		t.Fatalf("items = %+v, want one", items)
@@ -91,7 +98,7 @@ func TestWorkspaceSymbolPickerCapsEntries(t *testing.T) {
 	symbols := make([]lsp.WorkspaceSymbol, 0, maxWorkspaceSymbolPickerEntries+5)
 	for i := 0; i < maxWorkspaceSymbolPickerEntries+5; i++ {
 		symbols = append(symbols, workspaceSymbol(
-			fmt.Sprintf("sym%d", i), "file:///a.go",
+			fmt.Sprintf("sym%d", i), testFileURI("a.go"),
 			lsp.Position{Line: i}, lsp.Position{Line: i}))
 	}
 	items, shown := a.workspaceSymbolPicker(symbols)
@@ -119,7 +126,7 @@ func TestWorkspaceSymbolPickerConstructionCounts(t *testing.T) {
 	}
 	for i := 0; i < 1400; i++ {
 		symbols = append(symbols, workspaceSymbol(
-			fmt.Sprintf("valid%d", i), "file:///a.go",
+			fmt.Sprintf("valid%d", i), testFileURI("a.go"),
 			lsp.Position{Line: i}, lsp.Position{Line: i, Character: 1}))
 	}
 	items, shown := a.workspaceSymbolPicker(symbols)
@@ -215,7 +222,7 @@ func TestWorkspaceSymbolPickerDisplayedLabelIsInert(t *testing.T) {
 	a := &App{Workspace: workspace.New([]string{t.TempDir()})}
 	name := "café\x1b[31mred\u061cword\u2028line\u2029para"
 	items, shown := a.workspaceSymbolPicker([]lsp.WorkspaceSymbol{
-		workspaceSymbol(name, "file:///a.go", lsp.Position{Line: 1, Character: 2}, lsp.Position{Line: 1, Character: 3}),
+		workspaceSymbol(name, testFileURI("a.go"), lsp.Position{Line: 1, Character: 2}, lsp.Position{Line: 1, Character: 3}),
 	})
 	if len(items) != 1 {
 		t.Fatalf("items = %+v, want one", items)
@@ -252,7 +259,7 @@ func TestWorkspaceSymbolPickerCapsExaminedRecords(t *testing.T) {
 	for i := 0; i < examinedCap; i++ {
 		symbols = append(symbols, workspaceSymbol(fmt.Sprintf("denied%d", i), "untitled:Untitled-1", zero, zero))
 	}
-	symbols = append(symbols, workspaceSymbol("validAfterCap", "file:///a.go", zero, zero))
+	symbols = append(symbols, workspaceSymbol("validAfterCap", testFileURI("a.go"), zero, zero))
 	items, shown := a.workspaceSymbolPicker(symbols)
 	t.Logf("examined-cap probe: input=%d examinedCap=%d entriesConstructed=%d shown=%d", len(symbols), examinedCap, len(items), len(shown))
 	if len(items) != 0 || len(shown) != 0 {
@@ -663,7 +670,7 @@ func TestApplyLocationResultEventListsMultipleImplementations(t *testing.T) {
 	gen, _ := a.beginNavRequest()
 	if !a.applyLocationResultEvent(&LocationResult{
 		Method: "textDocument/implementation", Gen: gen,
-		Locations: []lsp.Location{loc("file:///work/ImplA.cs", 3), loc("file:///work/ImplB.cs", 7)},
+		Locations: []lsp.Location{loc(testFileURI("work", "ImplA.cs"), 3), loc(testFileURI("work", "ImplB.cs"), 7)},
 	}) {
 		t.Fatal("multiple implementations were not handled")
 	}
@@ -675,14 +682,14 @@ func TestApplyLocationResultEventListsMultipleImplementations(t *testing.T) {
 	}
 
 	items, targets := a.implementationItems([]lsp.Location{
-		loc("file:///work/ImplA.cs", 3),
-		loc("file:///work/ImplB.cs", 7),
+		loc(testFileURI("work", "ImplA.cs"), 3),
+		loc(testFileURI("work", "ImplB.cs"), 7),
 		loc("not-a-uri", 0),
 	})
 	if len(items) != 2 || len(targets) != 2 {
 		t.Fatalf("items = %d targets = %d, want both valid implementations (invalid URI skipped)", len(items), len(targets))
 	}
-	if targets[0].path != "/work/ImplA.cs" || targets[1].loc.Range.Start.Line != 7 {
+	if !strings.HasSuffix(targets[0].path, filepath.Join("work", "ImplA.cs")) || targets[1].loc.Range.Start.Line != 7 {
 		t.Fatalf("targets = %+v, want server order preserved with validated paths", targets)
 	}
 }
@@ -729,7 +736,7 @@ func TestLocalImplementationItemsFromIndex(t *testing.T) {
 // pending request; the server reply then replaces it and clears.
 func TestApplyReferencesResultLocalPreviewKeepsPending(t *testing.T) {
 	a := prepareListenTestApp(t)
-	loc := lsp.Location{URI: "file:///work/A.cs", Range: lsp.Range{
+	loc := lsp.Location{URI: testFileURI("work", "A.cs"), Range: lsp.Range{
 		Start: lsp.Position{Line: 1, Character: 0},
 		End:   lsp.Position{Line: 1, Character: 1},
 	}}
@@ -763,7 +770,7 @@ func TestApplyReferencesResultLocalPreviewKeepsPending(t *testing.T) {
 // overwrite the authoritative list.
 func TestApplyReferencesResultLateLocalPreviewIgnored(t *testing.T) {
 	a := prepareListenTestApp(t)
-	loc := lsp.Location{URI: "file:///work/A.cs", Range: lsp.Range{
+	loc := lsp.Location{URI: testFileURI("work", "A.cs"), Range: lsp.Range{
 		Start: lsp.Position{Line: 1, Character: 0},
 		End:   lsp.Position{Line: 1, Character: 1},
 	}}
@@ -788,7 +795,7 @@ func TestApplyReferencesResultLateLocalPreviewIgnored(t *testing.T) {
 // reply refreshes the panel silently without stealing keyboard focus.
 func TestApplyReferencesResultAnsweredKeepsFocus(t *testing.T) {
 	a := prepareListenTestApp(t)
-	loc := lsp.Location{URI: "file:///work/A.cs", Range: lsp.Range{
+	loc := lsp.Location{URI: testFileURI("work", "A.cs"), Range: lsp.Range{
 		Start: lsp.Position{Line: 1, Character: 0},
 		End:   lsp.Position{Line: 1, Character: 1},
 	}}
@@ -825,7 +832,7 @@ func TestApplyReferencesResultAnsweredKeepsFocus(t *testing.T) {
 // discarded: no second popup, no jump.
 func TestApplyLocationResultAnsweredImplDiscarded(t *testing.T) {
 	a := prepareListenTestApp(t)
-	loc := lsp.Location{URI: "file:///work/ImplA.cs", Range: lsp.Range{
+	loc := lsp.Location{URI: testFileURI("work", "ImplA.cs"), Range: lsp.Range{
 		Start: lsp.Position{Line: 3, Character: 0},
 		End:   lsp.Position{Line: 3, Character: 1},
 	}}
@@ -1127,7 +1134,7 @@ func TestSymbolKindIconMapping(t *testing.T) {
 	}
 
 	a := prepareListenTestApp(t)
-	sym := workspaceSymbol("Widget", "file:///work/Widget.cs",
+	sym := workspaceSymbol("Widget", testFileURI("work", "Widget.cs"),
 		lsp.Position{Line: 0, Character: 0}, lsp.Position{Line: 0, Character: 6})
 	sym.Kind = lsp.SKClass
 	items, _ := a.workspaceSymbolPaletteItems([]lsp.WorkspaceSymbol{sym})
@@ -1155,7 +1162,7 @@ func TestSymbolSourceTransitions(t *testing.T) {
 		t.Fatalf("source after index = %q, want the grep marker", got)
 	}
 
-	sym := workspaceSymbol("Widget", "file:///work/Widget.cs",
+	sym := workspaceSymbol("Widget", testFileURI("work", "Widget.cs"),
 		lsp.Position{Line: 0, Character: 7}, lsp.Position{Line: 0, Character: 13})
 	a.applyLiveWorkspaceSymbols(state, WorkspaceSymbolsResult{
 		Generation: 1, Query: "Wid", Symbols: []lsp.WorkspaceSymbol{sym},

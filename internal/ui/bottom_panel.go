@@ -4,6 +4,7 @@ import (
 	"github.com/gdamore/tcell/v3"
 
 	"github.com/eugenioenko/ttt/internal/term"
+	"github.com/eugenioenko/ttt/internal/widgets"
 )
 
 type BottomPanelWidget struct {
@@ -29,15 +30,27 @@ func (bp *BottomPanelWidget) OwnsPointerCapture() bool {
 	if !bp.Visible || bp.GetRect().H < 3 {
 		return false
 	}
-	return bp.Tabs.OwnsPointerCapture()
+	if bp.Tabs.OwnsPointerCapture() {
+		return true
+	}
+	owner, ok := bp.ActiveWidget().(widgets.PointerCaptureOwner)
+	return ok && owner.OwnsPointerCapture()
 }
 
 func (bp *BottomPanelWidget) CancelPointerCapture() bool {
-	return bp.Tabs.CancelPointerCapture()
+	canceled := bp.Tabs.CancelPointerCapture()
+	if w := bp.ActiveWidget(); w != nil {
+		canceled = widgets.CancelPointerCapture(w) || canceled
+	}
+	return canceled
 }
 
 func (bp *BottomPanelWidget) InvalidatePointerInteraction() bool {
-	return bp.Tabs.InvalidatePointerInteraction()
+	invalidated := bp.Tabs.InvalidatePointerInteraction()
+	if inv, ok := bp.ActiveWidget().(widgets.PointerInteractionInvalidator); ok {
+		invalidated = inv.InvalidatePointerInteraction() || invalidated
+	}
+	return invalidated
 }
 
 func (bp *BottomPanelWidget) SetPointerCaptureInvalidated(invalidated func()) {
