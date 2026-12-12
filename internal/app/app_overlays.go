@@ -44,6 +44,12 @@ func (a *App) DismissDialog() {
 		a.releaseTask(a.quickOpen.task)
 		a.quickOpen = nil
 	}
+	if a.symbolSearch != nil && a.Root.TopOverlayWidget() == a.symbolSearch.palette {
+		if a.symbolSearch.task != nil {
+			a.releaseTask(a.symbolSearch.task)
+		}
+		a.symbolSearch = nil
+	}
 	a.approvalDialog = nil
 	a.restoreFocus(a.Root.PopOverlay())
 }

@@ -80,9 +80,8 @@ describe("symbol navigation (issue 73)", () => {
     const { trace: tracePath } = startCase("workspace-symbol", ["--workspace-symbols"], [
       ["other.js", "// other file\n// second line\nfunction fakeWorkspaceTarget() {}\n"],
     ]);
-    tui.pressChord("ctrl+k", "w");
+    tui.exec("Go to Workspace Symbol");
     tui.type("fakeWorkspace");
-    tui.press("enter");
     tui.waitFor("FAKE_WORKSPACE_SYMBOL");
     const listed = tui.snapshot();
     tui.press("enter");
@@ -96,15 +95,15 @@ describe("symbol navigation (issue 73)", () => {
     expect(snapshots[listed]).toContain("FAKE_WORKSPACE_SYMBOL");
     expect(snapshots[listed]).toContain("other.js");
     expect(snapshots[after]).toContain("function fakeWorkspaceTarget");
-    expect(requests).toHaveLength(1);
-    expect(requests[0].params).toEqual({ query: "fakeWorkspace" });
+    expect(requests.length).toBeGreaterThan(0);
+    expect(requests[requests.length - 1].params).toEqual({ query: "fakeWorkspace" });
     expect(initialize).toHaveLength(1);
     expect(initialize[0].params.capabilities.workspace).not.toHaveProperty("symbol");
   });
 
-  it("opens the LSP outline via ctrl+k g and jumps on activate", () => {
+  it("opens the LSP outline via the outline command and jumps on activate", () => {
     const { file, trace: tracePath } = startCase("outline-lsp-jump", ["--symbols"]);
-    tui.pressChord("ctrl+k", "g");
+    tui.exec("Show Outline");
     tui.waitFor("FAKE_SYMBOL_1");
     const listed = tui.snapshot();
     tui.press("enter");
@@ -121,7 +120,7 @@ describe("symbol navigation (issue 73)", () => {
     expect(snapshots[after]).toContain("JUMPED// fake protocol");
   });
 
-  it("keeps the fallback outline via ctrl+k g without LSP", () => {
+  it("keeps the fallback outline via the outline command without LSP", () => {
     dir = createTempDir();
     const file = createTempFile(
       dir,
@@ -131,7 +130,7 @@ describe("symbol navigation (issue 73)", () => {
     tui.start(dir, file);
     tui.waitFor("Explore");
 
-    tui.pressChord("ctrl+k", "g");
+    tui.exec("Show Outline");
     tui.waitFor("§ Intro");
     const s0 = tui.snapshot();
     tui.press("down");

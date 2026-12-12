@@ -1,0 +1,96 @@
+package ui
+
+import (
+	"strings"
+	"testing"
+
+	"github.com/eugenioenko/ttt/internal/widgets"
+
+	"github.com/gdamore/tcell/v3"
+)
+
+func TestSymbolPaletteQueriesOnTypingAndLocksMode(t *testing.T) {
+	p := NewSymbolDialogWidget()
+	if p.mode != paletteSymbolMode {
+		t.Fatalf("mode = %v, want paletteSymbolMode", p.mode)
+	}
+	if p.Input.Config.Placeholder == "" {
+		t.Fatal("symbol palette input has no hint placeholder")
+	}
+	var queries []string
+	p.OnSymbolQuery = func(query string) { queries = append(queries, query) }
+	for _, text := range []string{"Foo", ">comm", ":12", "?help"} {
+		p.Input.SetText(text)
+		if p.mode != paletteSymbolMode {
+			t.Fatalf("typing %q switched mode to %v, want locked symbol mode", text, p.mode)
+		}
+	}
+	want := []string{"Foo", ">comm", ":12", "?help"}
+	if len(queries) != len(want) {
+		t.Fatalf("queries = %q, want %q", queries, want)
+	}
+	for i := range want {
+		if queries[i] != want[i] {
+			t.Fatalf("queries = %q, want %q", queries, want)
+		}
+	}
+}
+
+func TestSymbolPaletteLoadingRowAndActivation(t *testing.T) {
+	p := NewSymbolDialogWidget()
+	p.SetSymbolsLoading(true)
+	if p.loadingSince.IsZero() {
+		t.Fatal("loading start time was not recorded for the spinner/elapsed row")
+	}
+	if p.calculateLayout(80, 24).visibleItems < 1 {
+		t.Fatal("loading state has no row to show progress in")
+	}
+	var selected string
+	p.OnSymbolSelect = func(id string) { selected = id }
+	p.SetSymbols([]PaletteItem{
+		{ID: "0", Label: "Target", Detail: "pkg · target.go:3"},
+		{ID: "1", Label: "Other", Detail: "other.go:1"},
+	})
+	if p.symbolsLoading {
+		t.Fatal("SetSymbols did not clear the loading state")
+	}
+	if !p.loadingSince.IsZero() {
+		t.Fatal("SetSymbols did not clear the loading clock")
+	}
+	if len(p.Items) != 2 || p.Items[0].Label != "Target" {
+		t.Fatalf("items = %+v, want server order preserved", p.Items)
+	}
+	p.HandleEvent(tcell.NewEventKey(tcell.KeyDown, "", 0))
+	p.HandleEvent(tcell.NewEventKey(tcell.KeyEnter, "", 0))
+	if selected != "1" {
+		t.Fatalf("selected = %q, want highlighted second item", selected)
+	}
+}
+
+// A refresh query over an already populated list shows only the spinner
+// (on the divider row): the results stay visible and no Loading row or
+// box resize appears.
+func TestSymbolPaletteRefreshShowsOnlySpinnerOverPopulatedList(t *testing.T) {
+	p := NewSymbolDialogWidget()
+	p.SetSymbols([]PaletteItem{{ID: "0", Label: "Target", Detail: "Target.cs:5"}})
+	p.SetSymbolsLoading(true)
+	grid := makeGrid(80, 24)
+	p.Render(NewRenderSurface(grid, Rect{W: 80, H: 24}))
+	text := gridText(grid)
+	if !strings.Contains(text, "Target") {
+		t.Fatalf("populated list lost its result row while refreshing:\n%s", text)
+	}
+	if strings.Contains(text, "Loading") {
+		t.Fatalf("populated refresh showed the full Loading row, want spinner only:\n%s", text)
+	}
+	spinnerShown := false
+	for _, frame := range widgets.SpinnerFrames {
+		if strings.ContainsRune(text, frame) {
+			spinnerShown = true
+			break
+		}
+	}
+	if !spinnerShown {
+		t.Fatalf("no spinner frame drawn for refresh over populated list:\n%s", text)
+	}
+}

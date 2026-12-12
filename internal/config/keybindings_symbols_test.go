@@ -10,11 +10,14 @@ func TestSymbolSearchKeybindings(t *testing.T) {
 		}
 		byKey[b.Key] = b.Command
 	}
-	if got := byKey["ctrl+k g"]; got != "sidebar.outline" {
-		t.Errorf("ctrl+k g = %q, want sidebar.outline", got)
+	// Outline and workspace-symbol search ship without default chords: the
+	// commands stay palette-invocable and users bind their own keys (a
+	// prescribed chord can collide with plugin chords, e.g. Ctrl+K W).
+	if got, ok := byKey["ctrl+k g"]; ok {
+		t.Errorf("ctrl+k g = %q, want no default binding for sidebar.outline", got)
 	}
-	if got := byKey["ctrl+k w"]; got != "editor.goToWorkspaceSymbol" {
-		t.Errorf("ctrl+k w = %q, want editor.goToWorkspaceSymbol", got)
+	if got, ok := byKey["ctrl+k w"]; ok {
+		t.Errorf("ctrl+k w = %q, want no default binding for editor.goToWorkspaceSymbol", got)
 	}
 	if got := byKey["ctrl+t"]; got != "terminal.toggle" {
 		t.Errorf("ctrl+t = %q, want terminal.toggle unchanged", got)

@@ -1,0 +1,538 @@
+package symbolindex
+
+import "unicode"
+
+// ExtractCSharp extracts type and member declarations from C# source with a
+// tolerant token scan: comments and literals are blanked first, then a
+// brace-tracking pass records declarations at type depth. It is ctags-level
+// by design: declaration names and positions are exact, but no semantic
+// resolution happens (overloads, partials, and preprocessor branches are
+// recorded as written).
+func ExtractCSharp(path string, content []byte) []Record {
+	toks := tokenize(stripCommentsAndStrings([]rune(string(content))))
+	var records []Record
+	type typeCtx struct {
+		name  string
+		kind  int
+		depth int
+		enum  bool
+	}
+	var stack []typeCtx
+	var pendingName string
+	var pendingKind int
+	var pendingTok token
+	var pendingEnum bool
+	hasPending := false
+	braceDepth, bracketDepth, parenDepth, angleDepth := 0, 0, 0, 0
+	headerStart := 0
+	recorded := false
+
+	containerName := func() string {
+		name := ""
+		for i, ctx := range stack {
+			if i > 0 {
+				name += "."
+			}
+			name += ctx.name
+		}
+		return name
+	}
+	topDepth := func() int {
+		if len(stack) == 0 {
+			return 0
+		}
+		return stack[len(stack)-1].depth
+	}
+	atTypeLevel := func() bool {
+		return len(stack) == 0 || braceDepth == topDepth()
+	}
+	headerHas := func(from, to int, text string) bool {
+		for j := from; j < to && j < len(toks); j++ {
+			if toks[j].text == text {
+				return true
+			}
+		}
+		return false
+	}
+	lastIdentBefore := func(upto int) int {
+		for j := upto - 1; j >= headerStart; j-- {
+			if toks[j].text == "(" || toks[j].text == ")" {
+				return -1
+			}
+			if toks[j].ident {
+				return j
+			}
+		}
+		return -1
+	}
+	add := func(tok token, name string, kind int, container string) {
+		records = append(records, Record{
+			Name: name, Kind: kind, Container: container, Path: path,
+			Line: tok.line, Col: tok.col, EndLine: tok.line, EndCol: tok.col + len([]rune(name)),
+		})
+	}
+	memberKind := func(upto, defaultKind int) int {
+		if headerHas(headerStart, upto, "event") {
+			return KindEvent
+		}
+		return defaultKind
+	}
+	// declaratorNameOK reports whether the ident at ni can be a declarator
+	// name: after a type token, or as a continuation declarator right
+	// after a comma (`int a, b;`).
+	declaratorNameOK := func(ni int) bool {
+		return ni > headerStart || (ni == headerStart && ni > 0 && toks[ni-1].text == ",")
+	}
+
+	for i := 0; i < len(toks); i++ {
+		tok := toks[i]
+		switch tok.text {
+		case "[":
+			bracketDepth++
+			continue
+		case "]":
+			if bracketDepth > 0 {
+				bracketDepth--
+			}
+			continue
+		case "(":
+			if len(stack) > 0 && atTypeLevel() && parenDepth == 0 && bracketDepth == 0 && !recorded && !hasPending {
+				tryMethod(toks, i, headerStart, stack[len(stack)-1].name, containerName(), func(t token, name string, kind int) {
+					add(t, name, kind, containerName())
+					recorded = true
+				})
+			}
+			parenDepth++
+			continue
+		case ")":
+			if parenDepth > 0 {
+				parenDepth--
+			}
+			continue
+		case "{":
+			if hasPending && parenDepth == 0 {
+				add(pendingTok, pendingName, pendingKind, containerName())
+				stack = append(stack, typeCtx{name: pendingName, kind: pendingKind, depth: braceDepth + 1, enum: pendingEnum})
+				hasPending = false
+			} else if len(stack) > 0 && atTypeLevel() && parenDepth == 0 && bracketDepth == 0 && !recorded {
+				if i > headerStart && toks[i-1].ident && !headerHas(headerStart, i, "=") && !headerHas(headerStart, i, "(") {
+					kind := memberKind(i, KindProperty)
+					add(toks[i-1], toks[i-1].text, kind, containerName())
+					recorded = true
+				}
+			}
+			braceDepth++
+			headerStart = i + 1
+			recorded = false
+			angleDepth = 0
+			continue
+		case "}":
+			braceDepth--
+			for len(stack) > 0 && stack[len(stack)-1].depth > braceDepth {
+				stack = stack[:len(stack)-1]
+			}
+			headerStart = i + 1
+			recorded = false
+			angleDepth = 0
+			hasPending = false
+			continue
+		}
+		if parenDepth > 0 || bracketDepth > 0 {
+			continue
+		}
+		if tok.text == "<" && !recorded {
+			angleDepth++
+			continue
+		}
+		if tok.text == ">" && !recorded {
+			if angleDepth > 0 {
+				angleDepth--
+			}
+			continue
+		}
+		if tok.ident && tok.text == "delegate" && atTypeLevel() {
+			// delegate <return> Name<...>(...); — the name sits before the
+			// parameter list, not right after the keyword.
+			for j := i + 1; j < len(toks) && toks[j].text != ";" && toks[j].text != "{"; j++ {
+				if toks[j].text != "(" {
+					continue
+				}
+				ni := j - 1
+				if ni >= 0 && toks[ni].text == ">" {
+					depth := 0
+					for k := ni; k > i; k-- {
+						if toks[k].text == ">" {
+							depth++
+						}
+						if toks[k].text == "<" {
+							depth--
+							if depth == 0 {
+								ni = k - 1
+								break
+							}
+						}
+					}
+				}
+				if ni > i && toks[ni].ident {
+					pendingName, pendingKind, pendingTok, pendingEnum, hasPending = toks[ni].text, KindFunction, toks[ni], false, true
+					i = ni
+				}
+				break
+			}
+			continue
+		}
+		if tok.ident && isTypeKeyword(tok.text) && atTypeLevel() {
+			kind := typeKeywordKind(tok.text)
+			j := i + 1
+			if tok.text == "record" {
+				for j < len(toks) && (toks[j].text == "struct" || toks[j].text == "class") {
+					kind = typeKeywordKind(toks[j].text)
+					j++
+				}
+			}
+			if j < len(toks) && toks[j].ident {
+				pendingName, pendingKind, pendingTok, pendingEnum, hasPending = toks[j].text, kind, toks[j], tok.text == "enum", true
+				i = j
+			}
+			continue
+		}
+		if len(stack) > 0 && stack[len(stack)-1].enum && braceDepth == topDepth() && tok.ident {
+			prev := ""
+			if i > 0 {
+				prev = toks[i-1].text
+			}
+			if prev == "{" || prev == "," {
+				add(tok, tok.text, KindEnumMember, containerName())
+				recorded = true
+			}
+			continue
+		}
+		if tok.text == ";" && hasPending && parenDepth == 0 {
+			// Bodyless type declaration (delegate, positional record).
+			add(pendingTok, pendingName, pendingKind, containerName())
+			hasPending = false
+			headerStart = i + 1
+			recorded = false
+			angleDepth = 0
+			continue
+		}
+		if !atTypeLevel() || len(stack) == 0 {
+			continue
+		}
+		switch tok.text {
+		case "=":
+			if !recorded {
+				if ni := lastIdentBefore(i); declaratorNameOK(ni) {
+					kind := memberKind(i, KindField)
+					if i+1 < len(toks) && toks[i+1].text == ">" {
+						kind = memberKind(i, KindProperty)
+					}
+					add(toks[ni], toks[ni].text, kind, containerName())
+					recorded = true
+				}
+			}
+		case ",":
+			if angleDepth == 0 {
+				if !recorded {
+					if ni := lastIdentBefore(i); declaratorNameOK(ni) {
+						add(toks[ni], toks[ni].text, memberKind(i, KindField), containerName())
+					}
+				}
+				headerStart = i + 1
+				recorded = false
+			}
+		case ";":
+			if !recorded {
+				if ni := lastIdentBefore(i); declaratorNameOK(ni) {
+					add(toks[ni], toks[ni].text, memberKind(i, KindField), containerName())
+				}
+			}
+			headerStart = i + 1
+			recorded = false
+			angleDepth = 0
+		}
+	}
+	return records
+}
+
+func isTypeKeyword(s string) bool {
+	switch s {
+	case "class", "struct", "interface", "enum", "record", "delegate":
+		return true
+	}
+	return false
+}
+
+func typeKeywordKind(s string) int {
+	switch s {
+	case "struct":
+		return KindStruct
+	case "interface":
+		return KindInterface
+	case "enum":
+		return KindEnum
+	case "delegate":
+		return KindFunction
+	default:
+		return KindClass
+	}
+}
+
+var nonMethodNames = map[string]bool{
+	"if": true, "for": true, "foreach": true, "while": true, "switch": true,
+	"catch": true, "using": true, "lock": true, "return": true, "new": true,
+	"typeof": true, "sizeof": true, "checked": true, "unchecked": true,
+}
+
+// tryMethod records a method/constructor declaration when the '(' at i
+// opens a declaration parameter list rather than an invocation/initializer.
+func tryMethod(toks []token, i, headerStart int, enclosingType, container string, add func(tok token, name string, kind int)) {
+	j := i - 1
+	if j < headerStart {
+		return
+	}
+	if toks[j].text == ">" {
+		depth := 0
+		for k := j; k >= headerStart; k-- {
+			if toks[k].text == ">" {
+				depth++
+			}
+			if toks[k].text == "<" {
+				depth--
+				if depth == 0 {
+					j = k - 1
+					break
+				}
+			}
+		}
+	}
+	if j < headerStart || !toks[j].ident {
+		return
+	}
+	name := toks[j].text
+	if nonMethodNames[name] {
+		return
+	}
+	if j > headerStart && (toks[j-1].text == "operator" || toks[j-1].text == "new") {
+		return
+	}
+	for k := headerStart; k < j; k++ {
+		if toks[k].text == "=" {
+			return
+		}
+	}
+	depth := 0
+	k := i
+	for k < len(toks) {
+		if toks[k].text == "(" {
+			depth++
+		}
+		if toks[k].text == ")" {
+			depth--
+			if depth == 0 {
+				break
+			}
+		}
+		k++
+	}
+	if k >= len(toks) || k+1 >= len(toks) {
+		return
+	}
+	next := toks[k+1]
+	isArrow := next.text == "=>" || (next.text == "=" && k+2 < len(toks) && toks[k+2].text == ">")
+	if next.text == "{" || isArrow || next.text == ";" || (next.ident && next.text == "where") {
+		if name == enclosingType {
+			add(toks[j], name, KindConstructor)
+		} else {
+			add(toks[j], name, KindMethod)
+		}
+	}
+}
+
+type token struct {
+	text  string
+	ident bool
+	line  int
+	col   int
+}
+
+func tokenize(r []rune) []token {
+	var toks []token
+	line, col := 0, 0
+	for i := 0; i < len(r); {
+		c := r[i]
+		if c == '\n' {
+			line++
+			col = 0
+			i++
+			continue
+		}
+		if unicode.IsSpace(c) {
+			col++
+			i++
+			continue
+		}
+		startLine, startCol := line, col
+		if c == '@' && i+1 < len(r) && (unicode.IsLetter(r[i+1]) || r[i+1] == '_') {
+			j := i + 1
+			for j < len(r) && (unicode.IsLetter(r[j]) || unicode.IsDigit(r[j]) || r[j] == '_') {
+				j++
+			}
+			toks = append(toks, token{text: string(r[i+1 : j]), ident: true, line: startLine, col: startCol + 1})
+			col += j - i
+			i = j
+			continue
+		}
+		if unicode.IsLetter(c) || c == '_' {
+			j := i
+			for j < len(r) && (unicode.IsLetter(r[j]) || unicode.IsDigit(r[j]) || r[j] == '_') {
+				j++
+			}
+			toks = append(toks, token{text: string(r[i:j]), ident: true, line: startLine, col: startCol})
+			col += j - i
+			i = j
+			continue
+		}
+		if unicode.IsDigit(c) {
+			j := i
+			for j < len(r) && (unicode.IsLetter(r[j]) || unicode.IsDigit(r[j]) || r[j] == '_') {
+				j++
+			}
+			toks = append(toks, token{text: string(r[i:j]), line: startLine, col: startCol})
+			col += j - i
+			i = j
+			continue
+		}
+		toks = append(toks, token{text: string(c), line: startLine, col: startCol})
+		col++
+		i++
+	}
+	return toks
+}
+
+// stripCommentsAndStrings blanks comment, string, and char literal content
+// (preserving newlines and rune positions) so declaration-like text inside
+// them never reaches the tokenizer.
+func stripCommentsAndStrings(r []rune) []rune {
+	out := make([]rune, len(r))
+	copy(out, r)
+	blank := func(from, to int) {
+		for j := from; j < to && j < len(out); j++ {
+			if out[j] != '\n' {
+				out[j] = ' '
+			}
+		}
+	}
+	for i := 0; i < len(r); {
+		c := r[i]
+		switch {
+		case c == '/' && i+1 < len(r) && r[i+1] == '/':
+			j := i
+			for j < len(r) && r[j] != '\n' {
+				j++
+			}
+			blank(i, j)
+			i = j
+		case c == '/' && i+1 < len(r) && r[i+1] == '*':
+			j := i + 2
+			for j+1 < len(r) && !(r[j] == '*' && r[j+1] == '/') {
+				j++
+			}
+			end := min(j+2, len(r))
+			blank(i, end)
+			i = end
+		case (c == '@' && i+1 < len(r) && r[i+1] == '"') ||
+			(c == '@' && i+2 < len(r) && r[i+1] == '$' && r[i+2] == '"'):
+			// Verbatim string: "" is an escaped quote.
+			j := i + 1
+			if r[j] == '$' {
+				j++
+			}
+			j++
+			for j < len(r) {
+				if r[j] == '"' {
+					if j+1 < len(r) && r[j+1] == '"' {
+						j += 2
+						continue
+					}
+					j++
+					break
+				}
+				j++
+			}
+			blank(i, j)
+			i = j
+		case c == '"':
+			j := i
+			for j < len(r) && r[j] == '"' {
+				j++
+			}
+			quotes := j - i
+			if quotes >= 3 {
+				// Raw string: ends at a run of at least `quotes` quotes.
+				for j < len(r) {
+					if r[j] == '"' {
+						k := j
+						for k < len(r) && r[k] == '"' {
+							k++
+						}
+						run := k - j
+						j = k
+						if run >= quotes {
+							break
+						}
+						continue
+					}
+					j++
+				}
+				blank(i, j)
+				i = j
+				continue
+			}
+			j = i + 1
+			for j < len(r) {
+				if r[j] == '\\' {
+					j += 2
+					continue
+				}
+				if r[j] == '"' {
+					j++
+					break
+				}
+				if r[j] == '\n' {
+					break
+				}
+				j++
+			}
+			blank(i, j)
+			i = j
+		case c == '\'':
+			j := i + 1
+			ok := false
+			for j < len(r) && j <= i+8 {
+				if r[j] == '\\' {
+					j += 2
+					continue
+				}
+				if r[j] == '\'' {
+					ok = true
+					j++
+					break
+				}
+				if r[j] == '\n' {
+					break
+				}
+				j++
+			}
+			if ok {
+				blank(i, j)
+				i = j
+			} else {
+				i++
+			}
+		default:
+			i++
+		}
+	}
+	return out
+}

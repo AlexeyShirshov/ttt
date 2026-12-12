@@ -677,6 +677,165 @@ func TestWorkspaceSymbolsRequestAndParse(t *testing.T) {
 	}
 }
 
+func TestProjectInitializationPendingLifecycle(t *testing.T) {
+	c, _ := pipeClient(t)
+	if c.ProjectInitializationPending() {
+		t.Fatal("pending before any project was opened")
+	}
+	c.projectInitAwaited.Store(true)
+	if !c.ProjectInitializationPending() {
+		t.Fatal("not pending after a project open was requested")
+	}
+	c.handleNotification("workspace/projectInitializationComplete", nil)
+	if c.ProjectInitializationPending() {
+		t.Fatal("still pending after the completion notification")
+	}
+}
+
+func TestWorkspaceSymbolsWaitsForProjectInitialization(t *testing.T) {
+	c, server := pipeClient(t)
+	c.workspaceSymbols = true
+	c.projectInitAwaited.Store(true)
+	done := make(chan []WorkspaceSymbol, 1)
+	go func() {
+		symbols, err := c.WorkspaceSymbols(context.Background(), "Target")
+		if err != nil {
+			t.Errorf("WorkspaceSymbols: %v", err)
+		}
+		done <- symbols
+	}()
+	type recvResult struct {
+		msg jsonrpc.Message
+		err error
+	}
+	recvCh := make(chan recvResult, 1)
+	go func() {
+		msg, err := server.Receive()
+		recvCh <- recvResult{msg, err}
+	}()
+	select {
+	case r := <-recvCh:
+		t.Fatalf("workspace/symbol sent before project initialization completed: %+v err=%v", r.msg, r.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := server.Send(jsonrpc.Message{JSONRPC: "2.0", Method: "workspace/projectInitializationComplete"}); err != nil {
+		t.Fatal(err)
+	}
+	var req jsonrpc.Message
+	select {
+	case r := <-recvCh:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		req = r.msg
+	case <-time.After(5 * time.Second):
+		t.Fatal("workspace/symbol not sent after project initialization completed")
+	}
+	if req.Method != "workspace/symbol" {
+		t.Fatalf("method = %q, want workspace/symbol after initialization", req.Method)
+	}
+	if err := server.Send(jsonrpc.Reply{JSONRPC: "2.0", ID: req.ID,
+		Result: json.RawMessage(`[{"name":"Target","kind":6,"location":{"uri":"file:///Target.cs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":6}}}}]`)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case symbols := <-done:
+		if len(symbols) != 1 || symbols[0].Name != "Target" {
+			t.Fatalf("symbols = %+v, want the Target symbol after initialization", symbols)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WorkspaceSymbols did not return")
+	}
+}
+
+func TestDefinitionWaitsForProjectInitialization(t *testing.T) {
+	c, server := pipeClient(t)
+	c.projectInitAwaited.Store(true)
+	done := make(chan []Location, 1)
+	go func() {
+		locs, err := c.Definition("file:///Other.cs", 6, 20)
+		if err != nil {
+			t.Errorf("Definition: %v", err)
+		}
+		done <- locs
+	}()
+	type recvResult struct {
+		msg jsonrpc.Message
+		err error
+	}
+	recvCh := make(chan recvResult, 1)
+	go func() {
+		msg, err := server.Receive()
+		recvCh <- recvResult{msg, err}
+	}()
+	select {
+	case r := <-recvCh:
+		t.Fatalf("definition sent before project initialization completed: %+v err=%v", r.msg, r.err)
+	case <-time.After(200 * time.Millisecond):
+	}
+	if err := server.Send(jsonrpc.Message{JSONRPC: "2.0", Method: "workspace/projectInitializationComplete"}); err != nil {
+		t.Fatal(err)
+	}
+	var req jsonrpc.Message
+	select {
+	case r := <-recvCh:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		req = r.msg
+	case <-time.After(5 * time.Second):
+		t.Fatal("definition not sent after project initialization completed")
+	}
+	if req.Method != "textDocument/definition" {
+		t.Fatalf("method = %q, want textDocument/definition after initialization", req.Method)
+	}
+	if err := server.Send(jsonrpc.Reply{JSONRPC: "2.0", ID: req.ID,
+		Result: json.RawMessage(`[{"uri":"file:///Target.cs","range":{"start":{"line":4,"character":23},"end":{"line":4,"character":35}}}]`)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case locs := <-done:
+		if len(locs) != 1 || locs[0].URI != "file:///Target.cs" {
+			t.Fatalf("locations = %+v, want the Target.cs definition", locs)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Definition did not return")
+	}
+}
+
+func TestWorkspaceSymbolsProjectInitTimeoutProceeds(t *testing.T) {
+	prev := projectInitializationTimeout
+	projectInitializationTimeout = 50 * time.Millisecond
+	defer func() { projectInitializationTimeout = prev }()
+	c, server := pipeClient(t)
+	c.workspaceSymbols = true
+	c.projectInitAwaited.Store(true)
+	done := make(chan error, 1)
+	started := time.Now()
+	go func() {
+		_, err := c.WorkspaceSymbols(context.Background(), "Target")
+		done <- err
+	}()
+	req := receiveWithin(t, server)
+	if elapsed := time.Since(started); elapsed < 40*time.Millisecond {
+		t.Fatalf("query sent after %v, want it to wait out the initialization timeout", elapsed)
+	}
+	if req.Method != "workspace/symbol" {
+		t.Fatalf("method = %q, want workspace/symbol after the timeout", req.Method)
+	}
+	if err := server.Send(jsonrpc.Reply{JSONRPC: "2.0", ID: req.ID, Result: json.RawMessage(`[]`)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("WorkspaceSymbols after timeout: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WorkspaceSymbols did not return after the timeout")
+	}
+}
+
 func TestWorkspaceSymbolsUnsupportedSendsNothing(t *testing.T) {
 	var output bytes.Buffer
 	c := newClient(blockingReader(t), &output, ClientHooks{})
@@ -902,10 +1061,40 @@ func TestWorkspaceSymbolsCancellation(t *testing.T) {
 	}
 }
 
+func TestConfigurationDefaultsRoslynRefAssemblySearchOff(t *testing.T) {
+	c, _ := pipeClient(t)
+	params := json.RawMessage(`{"items":[{"section":"csharp|symbol_search.dotnet_search_reference_assemblies"},{"section":"csharp|completion.dotnet_show_name_completion_suggestions"}]}`)
+	result, err := c.answer("workspace/configuration", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, ok := result.([]any)
+	if !ok || len(items) != 2 {
+		t.Fatalf("result = %v, want two answers", result)
+	}
+	if items[0] != false {
+		t.Fatalf("ref assembly search default = %v, want false (standalone Roslyn enumerates referenced assemblies per query)", items[0])
+	}
+	if items[1] != nil {
+		t.Fatalf("unrelated section = %v, want null (server default)", items[1])
+	}
+
+	c.configure(nil, map[string]any{
+		"csharp|symbol_search": map[string]any{"dotnet_search_reference_assemblies": true},
+	})
+	result, err = c.answer("workspace/configuration", params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := result.([]any)[0]; got != true {
+		t.Fatalf("explicit user setting overridden: got %v, want true", got)
+	}
+}
+
 func TestWorkspaceSymbolsTimeout(t *testing.T) {
-	previous := requestTimeout
-	requestTimeout = 50 * time.Millisecond
-	t.Cleanup(func() { requestTimeout = previous })
+	previous := workspaceSymbolRequestTimeout
+	workspaceSymbolRequestTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { workspaceSymbolRequestTimeout = previous })
 	c, server := pipeClient(t)
 	c.workspaceSymbols = true
 	done := make(chan error, 1)
@@ -921,6 +1110,42 @@ func TestWorkspaceSymbolsTimeout(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("WorkspaceSymbols did not time out")
+	}
+}
+
+// TestWorkspaceSymbolsOutwaitsInteractiveTimeout: a reply slower than the
+// 10s interactive requestTimeout still succeeds because workspace/symbol
+// uses its own generous bound (cold Roslyn queries queue behind loading).
+func TestWorkspaceSymbolsOutwaitsInteractiveTimeout(t *testing.T) {
+	previous := requestTimeout
+	requestTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { requestTimeout = previous })
+	c, server := pipeClient(t)
+	c.workspaceSymbols = true
+	done := make(chan []WorkspaceSymbol, 1)
+	go func() {
+		symbols, err := c.WorkspaceSymbols(context.Background(), "Target")
+		if err != nil {
+			t.Errorf("WorkspaceSymbols: %v", err)
+		}
+		done <- symbols
+	}()
+	req := receiveWithin(t, server)
+	if req.Method != "workspace/symbol" {
+		t.Fatalf("method = %q, want workspace/symbol", req.Method)
+	}
+	time.Sleep(200 * time.Millisecond)
+	if err := server.Send(jsonrpc.Reply{JSONRPC: "2.0", ID: req.ID,
+		Result: json.RawMessage(`[{"name":"Target","kind":6,"location":{"uri":"file:///Target.cs","range":{"start":{"line":0,"character":0},"end":{"line":0,"character":6}}}}]`)}); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case symbols := <-done:
+		if len(symbols) != 1 || symbols[0].Name != "Target" {
+			t.Fatalf("symbols = %+v, want the slow Target reply", symbols)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("WorkspaceSymbols did not return after the slow reply")
 	}
 }
 

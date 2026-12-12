@@ -11,39 +11,38 @@ import (
 	"github.com/gdamore/tcell/v3"
 )
 
-func TestOutlineChordOpensOutline(t *testing.T) {
+func TestOutlineCommandOpensOutline(t *testing.T) {
 	h := newTestHarness(t, 100, 30)
 	defer h.stop()
 
 	path := writeOutlineFile(t, h)
 	h.openFile(path)
 
-	h.pressCtrl(tcell.KeyCtrlK)
-	h.pressRune('g')
+	h.exec("sidebar.outline")
 
 	if h.app.Sidebar.ActivePanel != "outline" {
-		t.Fatalf("expected active panel 'outline' after ctrl+k g, got %q", h.app.Sidebar.ActivePanel)
+		t.Fatalf("expected active panel 'outline' after outline command, got %q", h.app.Sidebar.ActivePanel)
 	}
 	h.assertContains("Section One")
 }
 
-// Without an LSP server for the file, ctrl+k g opens the fallback outline
-// and activating a symbol still jumps to its line (SYM-73-1 fallback branch).
-func TestOutlineChordFallbackJumpsOnActivate(t *testing.T) {
+// Without an LSP server for the file, the outline command opens the fallback
+// outline and activating a symbol still jumps to its line (SYM-73-1 fallback
+// branch). The command ships without a default chord; users bind their own.
+func TestOutlineCommandFallbackJumpsOnActivate(t *testing.T) {
 	h := newTestHarness(t, 100, 30)
 	defer h.stop()
 
 	path := writeOutlineFile(t, h)
 	h.openFile(path)
 
-	h.pressCtrl(tcell.KeyCtrlK)
-	h.pressRune('g')
+	h.exec("sidebar.outline")
 
 	if h.app.Sidebar.ActivePanel != "outline" {
-		t.Fatalf("expected active panel 'outline' after ctrl+k g, got %q", h.app.Sidebar.ActivePanel)
+		t.Fatalf("expected active panel 'outline' after outline command, got %q", h.app.Sidebar.ActivePanel)
 	}
 	if h.app.Root.Focused != h.app.Symbols.Adapter {
-		t.Fatal("expected outline panel focused after ctrl+k g")
+		t.Fatal("expected outline panel focused after outline command")
 	}
 
 	h.pressKey(tcell.KeyDown, tcell.ModNone)
