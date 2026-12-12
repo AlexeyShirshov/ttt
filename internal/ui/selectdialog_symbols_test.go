@@ -1,9 +1,11 @@
 package ui
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
+	"github.com/eugenioenko/ttt/internal/icons"
 	"github.com/eugenioenko/ttt/internal/widgets"
 
 	"github.com/gdamore/tcell/v3"
@@ -58,6 +60,35 @@ func TestSymbolPaletteHoverTooltipShowsTruncatedPath(t *testing.T) {
 	p.Render(NewRenderSurface(grid, Rect{W: 160, H: 40}))
 	if text := gridText(grid); !strings.Contains(text, longDetail) {
 		t.Fatalf("tooltip did not show the full detail:\n%s", text)
+	}
+}
+
+// The symbol palette uses the wide/tall layout (like the implementations
+// popup): 90 columns and up to 18 visible rows on a large screen.
+func TestSymbolPaletteLayoutIsWideAndTall(t *testing.T) {
+	p := NewSymbolDialogWidget()
+	items := make([]PaletteItem, 30)
+	for i := range items {
+		items[i] = PaletteItem{ID: fmt.Sprint(i), Label: fmt.Sprintf("S%02d", i)}
+	}
+	p.SetSymbols(items)
+	layout := p.calculateLayout(160, 50)
+	if layout.boxW != 90 {
+		t.Fatalf("boxW = %d, want 90", layout.boxW)
+	}
+	if layout.visibleItems != 18 {
+		t.Fatalf("visibleItems = %d, want 18", layout.visibleItems)
+	}
+}
+
+// Symbol rows show the kind icon before the label.
+func TestSymbolPaletteRowShowsKindIcon(t *testing.T) {
+	p := NewSymbolDialogWidget()
+	p.SetSymbols([]PaletteItem{{ID: "0", Label: "Widget", Detail: "Widget.cs:1", Icon: icons.Class}})
+	grid := makeGrid(160, 40)
+	p.Render(NewRenderSurface(grid, Rect{W: 160, H: 40}))
+	if text := gridText(grid); !strings.Contains(text, "◆ Widget") {
+		t.Fatalf("row does not show the class icon before the label:\n%s", text)
 	}
 }
 

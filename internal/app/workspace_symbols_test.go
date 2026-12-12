@@ -17,6 +17,7 @@ import (
 	"github.com/eugenioenko/ttt/internal/asynctask"
 	"github.com/eugenioenko/ttt/internal/config"
 	"github.com/eugenioenko/ttt/internal/i18n"
+	"github.com/eugenioenko/ttt/internal/icons"
 	"github.com/eugenioenko/ttt/internal/jsonrpc"
 	"github.com/eugenioenko/ttt/internal/lsp"
 	"github.com/eugenioenko/ttt/internal/symbolindex"
@@ -929,6 +930,31 @@ func TestWarmUpLanguageServerWithoutServer(t *testing.T) {
 	a.WarmUpLanguageServer()
 	if a.navRequestPending {
 		t.Fatal("warm-up started without a language server")
+	}
+}
+
+func TestSymbolKindIconMapping(t *testing.T) {
+	cases := map[lsp.SymbolKind]icons.Name{
+		lsp.SKClass:     icons.Class,
+		lsp.SKStruct:    icons.Class,
+		lsp.SKInterface: icons.Interface,
+		lsp.SKMethod:    icons.Function,
+		lsp.SKProperty:  icons.Field,
+		lsp.SKEnum:      icons.Symbol,
+	}
+	for kind, want := range cases {
+		if got := symbolKindIcon(kind); got != want {
+			t.Errorf("symbolKindIcon(%d) = %q, want %q", kind, got, want)
+		}
+	}
+
+	a := prepareListenTestApp(t)
+	sym := workspaceSymbol("Widget", "file:///work/Widget.cs",
+		lsp.Position{Line: 0, Character: 0}, lsp.Position{Line: 0, Character: 6})
+	sym.Kind = lsp.SKClass
+	items, _ := a.workspaceSymbolPaletteItems([]lsp.WorkspaceSymbol{sym})
+	if len(items) != 1 || items[0].Icon != icons.Class {
+		t.Fatalf("palette items = %+v, want the class icon carried through", items)
 	}
 }
 
