@@ -15,6 +15,7 @@ type LocationResult struct {
 	Err       error
 	Gen       uint64
 	Lang      string
+	Ext       string
 }
 
 // WarmupResult completes a background server warm-up request: it only
@@ -58,6 +59,7 @@ type ReferencesResult struct {
 	Err       error
 	Gen       uint64
 	Lang      string
+	Ext       string
 	// Local marks a ripgrep-derived preview shown while the authoritative
 	// server reply is still in flight.
 	Local bool
