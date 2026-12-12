@@ -958,6 +958,56 @@ func TestSymbolKindIconMapping(t *testing.T) {
 	}
 }
 
+// The dialog's provenance marker follows the latest results: grep
+// glyph for local (index) answers, language label for server answers.
+func TestSymbolSourceTransitions(t *testing.T) {
+	a := prepareListenTestApp(t)
+	palette := ui.NewSymbolDialogWidget()
+	state := &workspaceSymbolSearchState{palette: palette, generation: 1, langLabel: "C#"}
+	a.symbolSearch = state
+	a.ShowDialog(palette)
+	state.index = symbolindex.Build([]symbolindex.Record{
+		{Name: "Widget", Kind: 5, Path: "/work/Widget.cs", Line: 0, Col: 7},
+	})
+
+	if !a.applyLocalSymbolResults(state, "Wid") {
+		t.Fatal("index results not applied")
+	}
+	if got := palette.SymbolSource(); got != string(icons.Rune(icons.Grep)) {
+		t.Fatalf("source after index = %q, want the grep marker", got)
+	}
+
+	sym := workspaceSymbol("Widget", "file:///work/Widget.cs",
+		lsp.Position{Line: 0, Character: 7}, lsp.Position{Line: 0, Character: 13})
+	a.applyLiveWorkspaceSymbols(state, WorkspaceSymbolsResult{
+		Generation: 1, Query: "Wid", Symbols: []lsp.WorkspaceSymbol{sym},
+	})
+	if got := palette.SymbolSource(); got != "C#" {
+		t.Fatalf("source after server reply = %q, want C#", got)
+	}
+}
+
+// Escape from a focused non-terminal bottom-panel tab returns focus to
+// the editor on the first press (before editor-side dismissers).
+func TestEscapeFromBottomPanelReturnsFocusToEditor(t *testing.T) {
+	a := prepareListenTestApp(t)
+	a.ShowBottomPanel()
+	a.BottomPanel.SetActivePanel("references")
+	a.Root.SetFocus(a.References)
+	if a.Root.Focused != a.References {
+		t.Fatal("setup: references panel not focused")
+	}
+	if len(a.Root.EscapeDismissers) == 0 {
+		t.Fatal("no escape dismissers registered")
+	}
+	if !a.Root.EscapeDismissers[0]() {
+		t.Fatal("bottom-panel escape dismisser did not consume the key")
+	}
+	if a.Root.Focused != a.EditorGroup {
+		t.Fatalf("focused = %v, want the editor group after Escape", a.Root.Focused)
+	}
+}
+
 // The status bar shows the in-flight definition request from the press
 // until its result lands; a stale (superseded) result neither jumps nor
 // clears the newer request's indicator.

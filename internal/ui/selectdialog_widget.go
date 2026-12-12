@@ -70,6 +70,7 @@ type SelectDialogWidget struct {
 	loadingSince      time.Time
 	symbolQuery       string
 	symbolError       string
+	symbolSource      string
 	files             []PaletteFile
 	filesRequested    bool
 	filesLoading      bool
@@ -164,6 +165,19 @@ func (p *SelectDialogWidget) SetSymbolsLoading(loading bool) {
 		p.loadingSince = time.Time{}
 	}
 	p.symbolsLoading = loading
+}
+
+// SetSymbolSource sets the provenance marker shown at the right end of
+// the input row: a grep glyph for local results (index/ripgrep
+// preview), the language label (e.g. "C#") once the server reply lands.
+// "" hides it.
+func (p *SelectDialogWidget) SetSymbolSource(source string) {
+	p.symbolSource = source
+}
+
+// SymbolSource returns the current provenance marker.
+func (p *SelectDialogWidget) SymbolSource() string {
+	return p.symbolSource
 }
 
 // SetSymbolError shows a query failure in the empty list row instead of
@@ -296,6 +310,10 @@ func (p *SelectDialogWidget) Render(surface Surface) {
 	p.inputX = boxX + 1
 	p.inputY = boxY + 1
 	renderPanelInput(surface, p.Input, p.inputX, p.inputY, boxW-2)
+	if p.mode == paletteSymbolMode && p.symbolSource != "" {
+		w := textwidth.String(p.symbolSource)
+		surface.DrawText(boxX+boxW-2-w, p.inputY, p.symbolSource, boxX+boxW-1, term.StyleMuted)
+	}
 
 	if p.mode == paletteGoToLineMode {
 		p.visibleItems = layout.visibleItems
