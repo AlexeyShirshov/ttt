@@ -643,8 +643,8 @@ func TestApplyLocationResultEventReportsEmptyAndError(t *testing.T) {
 	}
 }
 
-// Several implementations are listed in the references panel instead of
-// jumping to whichever location the server returned first.
+// Several implementations open a popup list instead of jumping to
+// whichever location the server returned first.
 func TestApplyLocationResultEventListsMultipleImplementations(t *testing.T) {
 	a := prepareListenTestApp(t)
 	loc := func(uri string, line int) lsp.Location {
@@ -654,7 +654,7 @@ func TestApplyLocationResultEventListsMultipleImplementations(t *testing.T) {
 		}}
 	}
 
-	gen := a.beginNavRequest()
+	gen, _ := a.beginNavRequest()
 	if !a.applyLocationResultEvent(&LocationResult{
 		Method: "textDocument/implementation", Gen: gen,
 		Locations: []lsp.Location{loc("file:///work/ImplA.cs", 3), loc("file:///work/ImplB.cs", 7)},
@@ -664,11 +664,20 @@ func TestApplyLocationResultEventListsMultipleImplementations(t *testing.T) {
 	if a.navRequestPending {
 		t.Fatal("pending request not cleared")
 	}
-	if got := len(a.References.Items); got != 2 {
-		t.Fatalf("reference items = %d, want both implementations listed", got)
+	if !a.Root.HasModalOverlay() {
+		t.Fatal("multiple implementations did not open the popup list")
 	}
-	if a.BottomPanel.ActivePanel != "references" {
-		t.Fatalf("active panel = %q, want references", a.BottomPanel.ActivePanel)
+
+	items, targets := a.implementationItems([]lsp.Location{
+		loc("file:///work/ImplA.cs", 3),
+		loc("file:///work/ImplB.cs", 7),
+		loc("not-a-uri", 0),
+	})
+	if len(items) != 2 || len(targets) != 2 {
+		t.Fatalf("items = %d targets = %d, want both valid implementations (invalid URI skipped)", len(items), len(targets))
+	}
+	if targets[0].path != "/work/ImplA.cs" || targets[1].loc.Range.Start.Line != 7 {
+		t.Fatalf("targets = %+v, want server order preserved with validated paths", targets)
 	}
 }
 
@@ -717,7 +726,7 @@ func TestNavRequestSegmentShowsWhilePendingAndClearsOnResult(t *testing.T) {
 func TestApplyReferencesResultLifecycle(t *testing.T) {
 	a := prepareListenTestApp(t)
 
-	gen := a.beginNavRequest()
+	gen, _ := a.beginNavRequest()
 	if !a.navRequestPending {
 		t.Fatal("beginNavRequest did not mark the request pending")
 	}
@@ -739,7 +748,7 @@ func TestApplyReferencesResultLifecycle(t *testing.T) {
 		t.Fatalf("notification = %q, want the no-references notice", got)
 	}
 
-	gen = a.beginNavRequest()
+	gen, _ = a.beginNavRequest()
 	if a.applyReferencesResult(&ReferencesResult{
 		Gen: gen,
 		Err: errors.New("LSP request textDocument/references timed out"),
