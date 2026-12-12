@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"os"
@@ -176,6 +177,9 @@ func (a *App) maybeStartAutoWarmup() {
 		return
 	}
 	for _, c := range a.LspManager.UnwarmedClients() {
+		if !a.projectAutoWarmupEnabled(c.WorkDir) {
+			continue
+		}
 		key := c.Server + "\x00" + c.WorkDir
 		if a.warmupStarted == nil {
 			a.warmupStarted = map[string]bool{}
@@ -203,6 +207,46 @@ func (a *App) maybeStartAutoWarmup() {
 			a.beginWarmup(c.Server, c.WorkDir, target, line, col)
 		}
 	}
+}
+
+// projectAutoWarmupEnabled resolves the effective auto-warmup setting
+// for a server root: a per-project override in <root>/.ttt/settings.json
+// (lsp.autoWarmup) wins over the global setting. Results are cached per
+// root for the session, like the symbol index scan.
+func (a *App) projectAutoWarmupEnabled(workDir string) bool {
+	if a.warmupProjectCache == nil {
+		a.warmupProjectCache = map[string]*bool{}
+	}
+	if v, ok := a.warmupProjectCache[workDir]; ok {
+		if v != nil {
+			return *v
+		}
+		return a.Settings.LSP.AutoWarmupEnabled()
+	}
+	v := readProjectAutoWarmup(workDir)
+	a.warmupProjectCache[workDir] = v
+	if v != nil {
+		return *v
+	}
+	return a.Settings.LSP.AutoWarmupEnabled()
+}
+
+// readProjectAutoWarmup returns the lsp.autoWarmup override from
+// <workDir>/.ttt/settings.json, or nil when absent/unreadable.
+func readProjectAutoWarmup(workDir string) *bool {
+	data, err := os.ReadFile(filepath.Join(workDir, ".ttt", "settings.json"))
+	if err != nil {
+		return nil
+	}
+	var parsed struct {
+		LSP struct {
+			AutoWarmup *bool `json:"autoWarmup"`
+		} `json:"lsp"`
+	}
+	if err := json.Unmarshal(data, &parsed); err != nil {
+		return nil
+	}
+	return parsed.LSP.AutoWarmup
 }
 
 // warmupTargetInLines finds a ubiquitous symbol to warm the server

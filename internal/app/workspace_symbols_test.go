@@ -960,6 +960,51 @@ func TestFirstProjectCSharpFileFromSolution(t *testing.T) {
 	}
 }
 
+// lsp.autoWarmup resolves global setting first, then the per-project
+// .ttt/settings.json override.
+func TestProjectAutoWarmupEnabled(t *testing.T) {
+	a := prepareListenTestApp(t)
+	root := t.TempDir()
+	writeProject := func(body string) {
+		dir := filepath.Join(root, ".ttt")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// No project file: global default (true) applies.
+	if !a.projectAutoWarmupEnabled(root) {
+		t.Fatal("want enabled by default without a project override")
+	}
+
+	// Global off, no override: still off (cached per root, so use a fresh root).
+	a.Settings.LSP.AutoWarmup = new(bool)
+	root2 := t.TempDir()
+	if a.projectAutoWarmupEnabled(root2) {
+		t.Fatal("want disabled by the global setting")
+	}
+
+	// Project override wins over the global setting.
+	writeProject(`{"lsp":{"autoWarmup":true}}`)
+	a.warmupProjectCache = nil
+	if !a.projectAutoWarmupEnabled(root) {
+		t.Fatal("want the project override (true) to win over the global setting")
+	}
+
+	writeProject(`{"lsp":{"autoWarmup":false}}`)
+	a.warmupProjectCache = nil
+	if a.projectAutoWarmupEnabled(root) {
+		t.Fatal("want the project override (false) to disable auto warm-up")
+	}
+
+	if got := readProjectAutoWarmup(filepath.Join(root, "missing")); got != nil {
+		t.Fatalf("readProjectAutoWarmup(missing) = %v, want nil", *got)
+	}
+}
+
 // With no C# server resolvable, warm-up warns and starts nothing.
 func TestWarmUpLanguageServerWithoutServer(t *testing.T) {
 	a := prepareListenTestApp(t)
