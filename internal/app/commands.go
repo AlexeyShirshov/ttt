@@ -154,6 +154,12 @@ func RegisterEscapeDismissers(app *App) {
 			// The terminal keeps Escape for the shell (raw-key path).
 			if app.BottomPanel != nil && app.BottomPanel.ActivePanel != "terminal" &&
 				app.Root.Focused == app.BottomPanel.ActiveWidget() {
+				if app.BottomPanel.ActivePanel == "references" && app.navRequestPending {
+					// Leaving the preview without answering it: the
+					// late server reply refreshes silently instead of
+					// stealing focus back into the list.
+					app.markNavAnswered(app.navRequestGen)
+				}
 				app.FocusEditor()
 				return true
 			}

@@ -22,8 +22,9 @@ type LocationResult struct {
 // ends the loading segment (and flips the status segment once the
 // client reports warmed); locations are discarded.
 type WarmupResult struct {
-	Err error
-	Gen uint64
+	Err    error
+	Gen    uint64
+	Manual bool
 }
 
 type DiagnosticsResult struct {

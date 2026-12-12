@@ -72,8 +72,10 @@ func (a *App) RequestReferences(path, lang string, line, col int) {
 	// take minutes building semantic models, while a ripgrep occurrence
 	// scan answers in seconds. The authoritative reply replaces it.
 	if name := identifierAt(a.lspLines(path), lsp.Position{Line: line, Character: col}); name != "" {
+		roots := a.workspaceRootsOrDir(path)
+		excludes := a.effectiveScanExcludes(roots)
 		go func() {
-			locs := a.localReferenceLocations(ctx, name, path)
+			locs := a.localReferenceLocations(ctx, roots, excludes, name, path)
 			if len(locs) == 0 {
 				return
 			}
@@ -146,26 +148,26 @@ func (a *App) WarmUpLanguageServer() {
 		a.StatusWarn(i18n.Format("status.languageServerIsNotConfigured", i18n.Args{"lang": "csharp"}))
 		return
 	}
-	a.beginWarmup(serverKey, workDir, targetPath, line, col)
+	a.beginWarmup(serverKey, workDir, targetPath, line, col, true)
 }
 
 // beginWarmup starts one background warm-up search for a client. It
 // rides the nav-request machinery: the loading segment shows while it
 // runs, and an interactive navigation press supersedes (cancels) it.
-func (a *App) beginWarmup(serverKey, workDir, targetPath string, line, col int) {
+func (a *App) beginWarmup(serverKey, workDir, targetPath string, line, col int, manual bool) {
 	gen, ctx := a.beginNavRequest()
 	go func() {
 		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
 		if err != nil {
 			slog.Error("lsp client", "err", err)
-			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&WarmupResult{Gen: gen, Err: err}))
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&WarmupResult{Gen: gen, Err: err, Manual: manual}))
 			return
 		}
 		_, err = client.ReferencesContext(ctx, FileURI(targetPath), line, col, true)
 		if err != nil && ctx.Err() == nil {
 			slog.Error("lsp warmup", "err", err)
 		}
-		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&WarmupResult{Gen: gen, Err: err}))
+		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&WarmupResult{Gen: gen, Err: err, Manual: manual}))
 	}()
 }
 
@@ -208,7 +210,7 @@ func (a *App) maybeStartAutoWarmup() {
 			continue
 		}
 		a.warmupStarted[c.Client] = true
-		a.beginWarmup(c.Server, c.WorkDir, target, line, col)
+		a.beginWarmup(c.Server, c.WorkDir, target, line, col, false)
 		// beginWarmup rides the nav-request machinery, so starting a
 		// second client's warm-up now would cancel this one. Further
 		// clients wait for a later tick.
@@ -303,15 +305,27 @@ func (a *App) effectiveScanExcludes(roots []string) []string {
 	return out
 }
 
+// builtinScanExcludeDirs are always skipped by local scans/previews,
+// mirroring the symbol-index scan policy.
+var builtinScanExcludeDirs = []string{"bin", "obj", "node_modules"}
+
 // rgExcludeGlobs renders directory names as ripgrep exclude globs
 // (comma-separated, matching the search.Options.Exclude convention).
+// The built-in build/vendor directories are always included so local
+// previews never surface declarations or occurrences from them.
 func rgExcludeGlobs(dirs []string) string {
-	globs := make([]string, 0, len(dirs))
-	for _, d := range dirs {
-		if d = strings.TrimSpace(d); d != "" {
-			globs = append(globs, "**/"+d+"/**")
+	seen := make(map[string]bool)
+	var globs []string
+	add := func(list []string) {
+		for _, d := range list {
+			if d = strings.TrimSpace(d); d != "" && !seen[d] {
+				seen[d] = true
+				globs = append(globs, "**/"+d+"/**")
+			}
 		}
 	}
+	add(builtinScanExcludeDirs)
+	add(dirs)
 	return strings.Join(globs, ",")
 }
 
@@ -438,13 +452,29 @@ func solutionProjectDir(root string) string {
 	return ""
 }
 
+// pathUnderExcludedDir reports whether any component of dir relative to
+// root is an excluded directory name (firstCSharpFile only checks
+// descendants of its walk root, never ancestors above it).
+func pathUnderExcludedDir(root, dir string, excluded map[string]bool) bool {
+	rel, err := filepath.Rel(root, dir)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return false
+	}
+	for _, part := range strings.Split(rel, string(filepath.Separator)) {
+		if excluded[part] {
+			return true
+		}
+	}
+	return false
+}
+
 // firstProjectCSharpFile returns a .cs file that belongs to a project
 // under root: the first source file in the first solution project's
 // directory (so the file is in the opened solution), falling back to
 // the first project directory found by walking, then to any .cs file.
 func firstProjectCSharpFile(root string, excludeDirs []string) string {
 	excluded := warmupExcludeSet(excludeDirs)
-	if dir := solutionProjectDir(root); dir != "" {
+	if dir := solutionProjectDir(root); dir != "" && !pathUnderExcludedDir(root, dir, excluded) {
 		if f := firstCSharpFile(dir, excludeDirs); f != "" {
 			return f
 		}
@@ -478,18 +508,20 @@ func firstProjectCSharpFile(root string, excludeDirs []string) string {
 // occurrences of name in files with the queried file's extension,
 // sorted by path and position and capped. Matches are textual (same-name
 // symbols included); the server reply replaces them when it lands.
-func (a *App) localReferenceLocations(ctx context.Context, name, sourcePath string) []lsp.Location {
-	var roots []string
+func (a *App) workspaceRootsOrDir(sourcePath string) []string {
 	if a.Workspace != nil {
-		roots = a.Workspace.Paths()
+		if roots := a.Workspace.Paths(); len(roots) > 0 {
+			return roots
+		}
 	}
-	if len(roots) == 0 {
-		roots = []string{filepath.Dir(sourcePath)}
-	}
+	return []string{filepath.Dir(sourcePath)}
+}
+
+func (a *App) localReferenceLocations(ctx context.Context, roots, excludes []string, name, sourcePath string) []lsp.Location {
 	opts := search.Options{
 		CaseSensitive: true,
 		UseRegex:      true,
-		Exclude:       rgExcludeGlobs(a.effectiveScanExcludes(roots)),
+		Exclude:       rgExcludeGlobs(excludes),
 		Query:         `\b` + name + `\b`,
 	}
 	if ext := filepath.Ext(sourcePath); ext != "" {
@@ -601,10 +633,12 @@ func (a *App) applyReferencesResult(v *ReferencesResult) bool {
 		return false
 	}
 	if v.Err != nil {
+		a.clearLocalReferencesPreview()
 		a.StatusWarn(lsp.SanitizeLSPText(v.Err.Error(), maxWorkspaceSymbolErrorRunes))
 		return false
 	}
 	if len(v.Locations) == 0 {
+		a.clearLocalReferencesPreview()
 		a.StatusNotify(i18n.Text("status.noReferencesFound"))
 		return false
 	}
@@ -614,6 +648,18 @@ func (a *App) applyReferencesResult(v *ReferencesResult) bool {
 	}
 	a.showReferences(v.Locations, v.Gen != a.navPopupAnsweredGen, false, label)
 	return true
+}
+
+// clearLocalReferencesPreview drops a local preview when the server
+// reply that was supposed to replace it came back empty or failed, so
+// stale textual matches do not linger as if they were the answer.
+func (a *App) clearLocalReferencesPreview() {
+	if a.References == nil || !a.References.IsLocalPreview() {
+		return
+	}
+	a.References.SetItems(nil)
+	a.References.SetLocalPreview(false)
+	a.References.SetServerLabel("")
 }
 
 func (a *App) ShowReferences(locs []lsp.Location) {
@@ -649,15 +695,18 @@ func (a *App) showReferences(locs []lsp.Location, focus bool, local bool, server
 	a.References.SetItems(items)
 	a.References.SetLocalPreview(local)
 	a.References.SetServerLabel(serverLabel)
-	a.BottomPanel.SetActivePanel("references")
-	if !a.ContentSplit.ShowBottom {
-		a.ShowBottomPanel()
-	}
 	if focus {
+		a.BottomPanel.SetActivePanel("references")
+		if !a.ContentSplit.ShowBottom {
+			a.ShowBottomPanel()
+		}
 		// Land keyboard focus in the list: arrows/PgUp/PgDn/Home/End walk
 		// it, Enter jumps (and refocuses the editor), Escape returns.
 		a.Root.SetFocus(a.References)
 	}
+	// focus=false is a background refresh of an already-answered list:
+	// update items in place without reopening a hidden panel or
+	// switching away from the tab the user moved to meanwhile.
 }
 
 // applyLocationResultEvent applies a definition-family reply: jump on a

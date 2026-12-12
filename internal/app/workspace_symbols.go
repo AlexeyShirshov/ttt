@@ -156,6 +156,7 @@ type workspaceSymbolSearchState struct {
 	roots        []string
 	csharp       bool
 	langLabel    string
+	ext          string
 	currentQuery string
 }
 
@@ -181,9 +182,11 @@ func (a *App) ShowWorkspaceSymbolSearch() {
 	if path != "" {
 		serverKey, _, ok = a.lspResolve(path, lang)
 	}
+	ext := ""
 	if ok {
 		workDir = a.lspWorkDirFor(path, lang)
 		csharp = lang == "csharp" || strings.EqualFold(filepath.Ext(path), ".cs")
+		ext = filepath.Ext(path)
 	} else if anchor, root, found := a.workspaceCSharpAnchor(); found {
 		langLabel = "C#"
 		// No C# document needs to be open: a solution, project, or C# source
@@ -197,6 +200,7 @@ func (a *App) ShowWorkspaceSymbolSearch() {
 		if key, _, resolved := a.lspResolve(seed, "csharp"); resolved {
 			serverKey, workDir, ok = key, root, true
 			csharp = true
+			ext = ".cs"
 		}
 	}
 	if !ok {
@@ -218,6 +222,7 @@ func (a *App) ShowWorkspaceSymbolSearch() {
 		task:      NewTask[WorkspaceSymbolsResult](a, asynctask.TaskOptions{Delay: workspaceSymbolQueryDelay}),
 		csharp:    csharp,
 		langLabel: langLabel,
+		ext:       ext,
 	}
 	if a.Workspace != nil {
 		state.roots = a.Workspace.Paths()
@@ -459,10 +464,11 @@ func localSymbolSource() string {
 }
 
 // serverSourceLabel is the provenance marker for authoritative server
-// results: the session's language label (e.g. "C#").
+// results: the queried file's glyph when available, else the language
+// label (e.g. "C#").
 func (s *workspaceSymbolSearchState) serverSourceLabel() string {
-	if s.langLabel != "" {
-		return s.langLabel
+	if g := serverSourceGlyph(s.ext, s.langLabel); g != "" {
+		return g
 	}
 	return "LSP"
 }
@@ -475,8 +481,9 @@ func (a *App) scheduleRipgrepPreview(state *workspaceSymbolSearchState, generati
 		state.previewTask = NewTask[[]lsp.WorkspaceSymbol](a, asynctask.TaskOptions{})
 	}
 	roots := state.roots
+	excludes := a.effectiveScanExcludes(roots)
 	state.previewTask.Schedule(func(ctx context.Context) ([]lsp.WorkspaceSymbol, error) {
-		return a.ripgrepDeclarationSymbols(ctx, roots, query), nil
+		return a.ripgrepDeclarationSymbols(ctx, roots, excludes, query), nil
 	}, func(symbols []lsp.WorkspaceSymbol, _ error) {
 		a.applyRipgrepPreview(state, generation, symbols)
 	})
@@ -504,7 +511,7 @@ func (a *App) applyRipgrepPreview(state *workspaceSymbolSearchState, generation 
 
 // ripgrepDeclarationSymbols finds C# type declarations whose name
 // contains the query (case-insensitive), sorted by path and position.
-func (a *App) ripgrepDeclarationSymbols(ctx context.Context, roots []string, query string) []lsp.WorkspaceSymbol {
+func (a *App) ripgrepDeclarationSymbols(ctx context.Context, roots, excludes []string, query string) []lsp.WorkspaceSymbol {
 	q := strings.TrimSpace(query)
 	if q == "" || len(roots) == 0 {
 		return nil
@@ -514,7 +521,7 @@ func (a *App) ripgrepDeclarationSymbols(ctx context.Context, roots []string, que
 		CaseSensitive: false,
 		UseRegex:      true,
 		Include:       "*.cs",
-		Exclude:       rgExcludeGlobs(a.effectiveScanExcludes(roots)),
+		Exclude:       rgExcludeGlobs(excludes),
 		Query:         pattern,
 	}, roots)
 	if err != nil || len(found) == 0 {

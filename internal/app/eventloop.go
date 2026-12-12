@@ -403,6 +403,9 @@ func RunEventLoop(
 				}
 			case *WarmupResult:
 				if app.finishNavRequest(v.Gen) {
+					if v.Manual && v.Err != nil {
+						app.StatusWarn(lsp.SanitizeLSPText(v.Err.Error(), maxWorkspaceSymbolErrorRunes))
+					}
 					syncStatus()
 				}
 			case *RenameResult:

@@ -866,7 +866,7 @@ func TestRipgrepDeclarationSymbolsAndPreviewApply(t *testing.T) {
 	write("src/DataContext.cs", "namespace N;\npublic sealed class DataContext : IDataContext { }\n")
 	write("src/Usage.cs", "namespace N;\npublic static class Consumer { static IDataContext Make() => new DataContext(); }\n")
 
-	symbols := a.ripgrepDeclarationSymbols(context.Background(), []string{root}, "data")
+	symbols := a.ripgrepDeclarationSymbols(context.Background(), []string{root}, a.effectiveScanExcludes([]string{root}), "data")
 	got := map[string]bool{}
 	for _, s := range symbols {
 		got[s.Name] = true
@@ -907,10 +907,10 @@ func TestRipgrepPreviewWithoutRipgrep(t *testing.T) {
 	}
 	a.Workspace = workspace.New([]string{root})
 
-	if got := a.ripgrepDeclarationSymbols(context.Background(), []string{root}, "Data"); len(got) != 0 {
+	if got := a.ripgrepDeclarationSymbols(context.Background(), []string{root}, a.effectiveScanExcludes([]string{root}), "Data"); len(got) != 0 {
 		t.Fatalf("symbols = %v, want none without ripgrep", got)
 	}
-	if got := a.localReferenceLocations(context.Background(), "IDataContext", path); len(got) != 0 {
+	if got := a.localReferenceLocations(context.Background(), []string{root}, a.effectiveScanExcludes([]string{root}), "IDataContext", path); len(got) != 0 {
 		t.Fatalf("locations = %v, want none without ripgrep", got)
 	}
 }
@@ -1065,7 +1065,7 @@ func TestEffectiveScanExcludes(t *testing.T) {
 			t.Fatalf("effectiveScanExcludes = %v, want %v", got, want)
 		}
 	}
-	if glob := rgExcludeGlobs([]string{"generated", "gen2"}); glob != "**/generated/**,**/gen2/**" {
+	if glob := rgExcludeGlobs([]string{"generated", "gen2"}); glob != "**/bin/**,**/obj/**,**/node_modules/**,**/generated/**,**/gen2/**" {
 		t.Fatalf("rgExcludeGlobs = %q", glob)
 	}
 }
