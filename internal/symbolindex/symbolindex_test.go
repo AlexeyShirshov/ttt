@@ -164,6 +164,42 @@ func keys(m map[string]Record) []string {
 	return out
 }
 
+func TestScanExcludedDirs(t *testing.T) {
+	root := t.TempDir()
+	write := func(rel, body string) {
+		path := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("A.cs", "public class A { }\n")
+	write(filepath.Join("generated", "G.cs"), "public class G { }\n")
+
+	store := NewStore()
+	stats, err := Scan(context.Background(), []string{root}, store, []string{"generated"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Total != 1 {
+		t.Fatalf("scan with exclusion = %+v, want only A.cs counted", stats)
+	}
+	if got := names(store.Records()); contains(got, "G") {
+		t.Fatalf("records = %v, want generated/G.cs excluded", got)
+	}
+
+	// Without the exclusion the same tree indexes both files.
+	store2 := NewStore()
+	if _, err := Scan(context.Background(), []string{root}, store2, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := names(store2.Records()); !contains(got, "G") {
+		t.Fatalf("records without exclusion = %v, want G present", got)
+	}
+}
+
 func TestScanIncrementalAndInvalidation(t *testing.T) {
 	root := t.TempDir()
 	write := func(rel, body string) string {
@@ -182,7 +218,7 @@ func TestScanIncrementalAndInvalidation(t *testing.T) {
 	write(filepath.Join(".pdca", "baseline", "Copy.cs"), "public class Copy { public void M4() {} }\n")
 
 	store := NewStore()
-	stats, err := Scan(context.Background(), []string{root}, store)
+	stats, err := Scan(context.Background(), []string{root}, store, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -214,7 +250,7 @@ func TestScanIncrementalAndInvalidation(t *testing.T) {
 	if err := os.Chtimes(aPath, future, future); err != nil {
 		t.Fatal(err)
 	}
-	stats, err = Scan(context.Background(), []string{root}, loaded)
+	stats, err = Scan(context.Background(), []string{root}, loaded, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +266,7 @@ func TestScanIncrementalAndInvalidation(t *testing.T) {
 	if err := os.Remove(bPath); err != nil {
 		t.Fatal(err)
 	}
-	stats, err = Scan(context.Background(), []string{root}, loaded)
+	stats, err = Scan(context.Background(), []string{root}, loaded, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

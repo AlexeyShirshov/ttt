@@ -702,7 +702,7 @@ func TestLocalImplementationItemsFromIndex(t *testing.T) {
 
 	a.Workspace = workspace.New([]string{root})
 	store := symbolindex.NewStore()
-	if _, err := symbolindex.Scan(context.Background(), []string{root}, store); err != nil {
+	if _, err := symbolindex.Scan(context.Background(), []string{root}, store, nil); err != nil {
 		t.Fatal(err)
 	}
 	a.symbolStore = store
@@ -955,7 +955,7 @@ func TestFirstProjectCSharpFileFromSolution(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(root, "App.slnx"), []byte(slnx), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if got := firstProjectCSharpFile(root); got != want {
+	if got := firstProjectCSharpFile(root, nil); got != want {
 		t.Fatalf("firstProjectCSharpFile = %q, want the solution project's file %q", got, want)
 	}
 }
@@ -996,19 +996,77 @@ func TestProjectAutoWarmupEnabled(t *testing.T) {
 
 	// Project override wins over the global setting.
 	writeProject(`{"lsp":{"autoWarmup":true}}`)
-	a.warmupProjectCache = nil
+	a.projectLSPCache = nil
 	if !a.projectAutoWarmupEnabled(root) {
 		t.Fatal("want the project override (true) to win over the global setting")
 	}
 
 	writeProject(`{"lsp":{"autoWarmup":false}}`)
-	a.warmupProjectCache = nil
+	a.projectLSPCache = nil
 	if a.projectAutoWarmupEnabled(root) {
 		t.Fatal("want the project override (false) to disable auto warm-up")
 	}
 
-	if got := readProjectAutoWarmup(filepath.Join(root, "missing")); got != nil {
-		t.Fatalf("readProjectAutoWarmup(missing) = %v, want nil", *got)
+	if got := readProjectLSPSettings(filepath.Join(root, "missing")); got.autoWarmup != nil || got.idleTimeoutSec != nil {
+		t.Fatalf("readProjectLSPSettings(missing) = %+v, want no overrides", got)
+	}
+}
+
+// Scan exclusions union the global list with each root's project list.
+func TestEffectiveScanExcludes(t *testing.T) {
+	a := prepareListenTestApp(t)
+	a.Settings.Scan.ExcludeDirs = []string{"globalgen"}
+
+	root := t.TempDir()
+	dir := filepath.Join(root, ".ttt")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"scan":{"excludeDirs":["generated","globalgen"]}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	got := a.effectiveScanExcludes([]string{root})
+	want := map[string]bool{"globalgen": true, "generated": true}
+	if len(got) != len(want) {
+		t.Fatalf("effectiveScanExcludes = %v, want %v", got, want)
+	}
+	for _, d := range got {
+		if !want[d] {
+			t.Fatalf("effectiveScanExcludes = %v, want %v", got, want)
+		}
+	}
+	if glob := rgExcludeGlobs([]string{"generated", "gen2"}); glob != "**/generated/**,**/gen2/**" {
+		t.Fatalf("rgExcludeGlobs = %q", glob)
+	}
+}
+
+// Per-project idle timeout: .ttt/settings.json beats the global setting,
+// which beats the built-in default.
+func TestProjectIdleTimeoutResolution(t *testing.T) {
+	a := prepareListenTestApp(t)
+
+	plain := t.TempDir()
+	if got := a.lspIdleTimeoutFor(plain); got != config.DefaultIdleTimeout {
+		t.Fatalf("idle timeout without any setting = %v, want default %v", got, config.DefaultIdleTimeout)
+	}
+
+	global := 30
+	a.Settings.LSP.IdleTimeoutSec = &global
+	if got := a.lspIdleTimeoutFor(t.TempDir()); got != 30*time.Second {
+		t.Fatalf("idle timeout from global setting = %v, want 30s", got)
+	}
+
+	proj := t.TempDir()
+	dir := filepath.Join(proj, ".ttt")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(`{"lsp":{"idleTimeoutSec":42}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := a.lspIdleTimeoutFor(proj); got != 42*time.Second {
+		t.Fatalf("idle timeout from project override = %v, want 42s", got)
 	}
 }
 

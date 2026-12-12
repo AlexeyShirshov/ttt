@@ -137,6 +137,23 @@ type LSPSettings struct {
 	// projects finish loading. Off by default; enable globally here or
 	// per project via .ttt/settings.json in the workspace root.
 	AutoWarmup *bool `json:"autoWarmup,omitempty"`
+	// IdleTimeoutSec is how long an idle language server outlives its
+	// last open document before being stopped. Nil means the default
+	// (10m). A workspace can override it per project via
+	// .ttt/settings.json in its root.
+	IdleTimeoutSec *int `json:"idleTimeoutSec,omitempty"`
+}
+
+// DefaultIdleTimeout is the idle language-server lifetime when neither
+// the global nor a per-project setting specifies one.
+const DefaultIdleTimeout = 10 * time.Minute
+
+// IdleTimeout returns the idle server lifetime for these settings.
+func (l LSPSettings) IdleTimeout() time.Duration {
+	if l.IdleTimeoutSec == nil || *l.IdleTimeoutSec < 0 {
+		return DefaultIdleTimeout
+	}
+	return time.Duration(*l.IdleTimeoutSec) * time.Second
 }
 
 // AutoWarmupEnabled reports whether automatic warm-up is on (default off).
@@ -150,6 +167,16 @@ func (l LSPSettings) ShouldNotifyAvailability() bool {
 
 func (l LSPSettings) ShouldNotifyMissingServer() bool {
 	return l.NotifyMissingServer == nil || *l.NotifyMissingServer
+}
+
+// ScanSettings controls workspace source scanning (the persistent
+// symbol index and the local ripgrep previews built on it).
+type ScanSettings struct {
+	// ExcludeDirs lists directory names skipped anywhere in the tree,
+	// in addition to the built-in hidden/bin/obj/node_modules skips.
+	// A workspace can extend the list per project via
+	// .ttt/settings.json in its root.
+	ExcludeDirs []string `json:"excludeDirs,omitempty"`
 }
 
 func (l LSPSettings) IsEnabled() bool {
@@ -650,6 +677,7 @@ type Settings struct {
 	Git          GitSettings          `json:"git"`
 	Terminal     TerminalSettings     `json:"terminal"`
 	LSP          LSPSettings          `json:"lsp"`
+	Scan         ScanSettings         `json:"scan,omitzero"`
 	Autocomplete AutocompleteSettings `json:"autocomplete"`
 	Markdown     MarkdownSettings     `json:"markdown"`
 	Image        ImageSettings        `json:"image"`
@@ -671,7 +699,7 @@ type Settings struct {
 // Any other top-level key is preserved via Settings.Extra.
 var knownSettingsKeys = map[string]bool{
 	"debug": true, "links": true, "version": true, "theme": true, "debugMode": true, "reuseWindow": true, "appearance": true, "editor": true, "language": true,
-	"search": true, "quickOpen": true, "explorer": true, "sidebar": true, "panel": true, "git": true, "terminal": true, "lsp": true,
+	"search": true, "quickOpen": true, "explorer": true, "sidebar": true, "panel": true, "git": true, "terminal": true, "lsp": true, "scan": true,
 	"autocomplete": true, "markdown": true, "image": true, "plugins": true, "formatters": true, "welcome": true, "update": true, "applications": true, "keyboard": true,
 }
 
