@@ -903,6 +903,38 @@ func TestRipgrepDeclarationSymbolsAndPreviewApply(t *testing.T) {
 	}
 }
 
+func TestRipgrepPreviewRejectedAfterServerAnswer(t *testing.T) {
+	a := prepareListenTestApp(t)
+	palette := ui.NewSymbolDialogWidget()
+	state := &workspaceSymbolSearchState{palette: palette, generation: 3, answeredGeneration: 3}
+	a.symbolSearch = state
+	a.ShowDialog(palette)
+	palette.SetSymbolError("boom")
+
+	zero := lsp.Position{Line: 0, Character: 0}
+	symbols := []lsp.WorkspaceSymbol{
+		workspaceSymbol("Widget", testFileURI("a.go"), zero, lsp.Position{Line: 0, Character: 6}),
+	}
+	if a.applyRipgrepPreview(state, 3, symbols) {
+		t.Fatal("preview applied after the server reply for the same generation")
+	}
+	if len(palette.Items) != 0 {
+		t.Fatalf("preview populated %d items after server answer", len(palette.Items))
+	}
+	if palette.SymbolError() != "boom" {
+		t.Fatalf("preview cleared the symbol error: %q", palette.SymbolError())
+	}
+	if palette.SymbolsLoading() {
+		t.Fatal("preview restarted loading after server answer")
+	}
+
+	// Control: the same preview applies while the request is pending.
+	state.answeredGeneration = 0
+	if !a.applyRipgrepPreview(state, 3, symbols) {
+		t.Fatal("preview not applied while server reply pending")
+	}
+}
+
 // Without ripgrep on PATH both local previews degrade to nothing: the
 // dialog and find-references fall back to index/server results only.
 func TestRipgrepPreviewWithoutRipgrep(t *testing.T) {

@@ -510,6 +510,9 @@ func (a *App) applyRipgrepPreview(state *workspaceSymbolSearchState, generation 
 	if a.symbolSearch != state || generation != state.generation || a.Root.TopOverlayWidget() != state.palette {
 		return false
 	}
+	if state.answeredGeneration == generation {
+		return false
+	}
 	if state.index != nil || len(state.palette.Items) > 0 || len(symbols) == 0 {
 		return false
 	}
