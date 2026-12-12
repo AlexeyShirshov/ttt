@@ -1029,7 +1029,7 @@
   "pr.pullRequest": "Pull request",
   "problems.noProblemsDetected": "No problems detected",
   "references.localPreview": "Local preview — waiting for the server…",
-  "references.serverResults": "{lang} — server results",
+  "references.serverResults": "Server results",
   "references.noReferences": "No references",
   "search.all": "All",
   "search.checkingReplacements": "Checking replacements…",

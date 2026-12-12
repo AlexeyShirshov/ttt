@@ -16,6 +16,7 @@ import (
 
 	"github.com/eugenioenko/ttt/internal/asynctask"
 	"github.com/eugenioenko/ttt/internal/config"
+	"github.com/eugenioenko/ttt/internal/fileicons"
 	"github.com/eugenioenko/ttt/internal/i18n"
 	"github.com/eugenioenko/ttt/internal/icons"
 	"github.com/eugenioenko/ttt/internal/jsonrpc"
@@ -755,6 +756,30 @@ func TestApplyReferencesResultLocalPreviewKeepsPending(t *testing.T) {
 	}
 }
 
+// A local preview arriving after the server reply was applied must not
+// overwrite the authoritative list.
+func TestApplyReferencesResultLateLocalPreviewIgnored(t *testing.T) {
+	a := prepareListenTestApp(t)
+	loc := lsp.Location{URI: "file:///work/A.cs", Range: lsp.Range{
+		Start: lsp.Position{Line: 1, Character: 0},
+		End:   lsp.Position{Line: 1, Character: 1},
+	}}
+
+	gen, _ := a.beginNavRequest()
+	if !a.applyReferencesResult(&ReferencesResult{Gen: gen, Lang: "C#", Ext: ".cs", Locations: []lsp.Location{loc, loc}}) {
+		t.Fatal("server reply not applied")
+	}
+	if a.applyReferencesResult(&ReferencesResult{Gen: gen, Local: true, Locations: []lsp.Location{loc}}) {
+		t.Fatal("late local preview applied over the server reply")
+	}
+	if got := len(a.References.Items); got != 2 {
+		t.Fatalf("reference items = %d, want the server list kept", got)
+	}
+	if a.References.IsLocalPreview() {
+		t.Fatal("late local preview marked the panel local")
+	}
+}
+
 // Once the user answers a local preview (jumps from the list), the
 // pending server search keeps running — the segment stays — and its
 // reply refreshes the panel silently without stealing keyboard focus.
@@ -773,7 +798,7 @@ func TestApplyReferencesResultAnsweredKeepsFocus(t *testing.T) {
 	a.navPopupAnsweredGen = gen
 	a.Root.SetFocus(a.EditorGroup)
 
-	if !a.applyReferencesResult(&ReferencesResult{Gen: gen, Lang: "C#", Locations: []lsp.Location{loc, loc}}) {
+	if !a.applyReferencesResult(&ReferencesResult{Gen: gen, Lang: "C#", Ext: ".cs", Locations: []lsp.Location{loc, loc}}) {
 		t.Fatal("server reply not applied")
 	}
 	if a.navRequestPending {
@@ -782,8 +807,8 @@ func TestApplyReferencesResultAnsweredKeepsFocus(t *testing.T) {
 	if a.References.IsLocalPreview() {
 		t.Fatal("server reply did not clear the local-preview mark")
 	}
-	if got := a.References.SourceLabel(); !strings.Contains(got, "C#") {
-		t.Fatalf("source label = %q, want the C# server provenance", got)
+	if got := a.References.SourceLabel(); !strings.Contains(got, fileicons.ForFile("x.cs").Glyph) {
+		t.Fatalf("source label = %q, want the .cs file glyph as server provenance", got)
 	}
 	if got := len(a.References.Items); got != 2 {
 		t.Fatalf("reference items = %d, want the server reply replacing the preview", got)

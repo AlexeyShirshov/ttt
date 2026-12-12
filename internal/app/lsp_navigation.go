@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/eugenioenko/ttt/internal/fileicons"
 	"github.com/eugenioenko/ttt/internal/i18n"
 	"github.com/eugenioenko/ttt/internal/icons"
 	"github.com/eugenioenko/ttt/internal/lsp"
@@ -75,23 +76,23 @@ func (a *App) RequestReferences(path, lang string, line, col int) {
 			if len(locs) == 0 {
 				return
 			}
-			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Lang: lang, Locations: locs, Local: true}))
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Lang: lang, Ext: filepath.Ext(path), Locations: locs, Local: true}))
 		}()
 	}
 	go func() {
 		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
 		if err != nil {
 			slog.Error("lsp client", "err", err)
-			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Lang: lang, Err: err}))
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Lang: lang, Ext: filepath.Ext(path), Err: err}))
 			return
 		}
 		locs, err := client.ReferencesContext(ctx, FileURI(path), line, col, true)
 		if err != nil {
 			slog.Error("lsp references", "err", err)
-			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Lang: lang, Err: err}))
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Lang: lang, Ext: filepath.Ext(path), Err: err}))
 			return
 		}
-		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Lang: lang, Locations: locs}))
+		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Lang: lang, Ext: filepath.Ext(path), Locations: locs}))
 	}()
 }
 
@@ -577,11 +578,13 @@ func (a *App) markNavAnswered(gen uint64) {
 func (a *App) applyReferencesResult(v *ReferencesResult) bool {
 	if v.Local {
 		// Preview only: the request stays pending (segment keeps
-		// spinning) until the authoritative server reply lands.
-		if v.Gen != a.navRequestGen || len(v.Locations) == 0 {
+		// spinning) until the authoritative server reply lands. A
+		// preview arriving after that reply (pending already cleared)
+		// must not overwrite it.
+		if v.Gen != a.navRequestGen || !a.navRequestPending || len(v.Locations) == 0 {
 			return false
 		}
-		a.showReferences(v.Locations, true, true, "")
+		a.showReferences(v.Locations, v.Gen != a.navPopupAnsweredGen, true, "")
 		return true
 	}
 	if !a.finishNavRequest(v.Gen) {
@@ -596,8 +599,8 @@ func (a *App) applyReferencesResult(v *ReferencesResult) bool {
 		return false
 	}
 	label := ""
-	if v.Lang != "" {
-		label = i18n.Format("references.serverResults", i18n.Args{"lang": v.Lang})
+	if g := serverSourceGlyph(v.Ext, v.Lang); g != "" {
+		label = g + " " + i18n.Text("references.serverResults")
 	}
 	a.showReferences(v.Locations, v.Gen != a.navPopupAnsweredGen, false, label)
 	return true
@@ -689,7 +692,7 @@ func (a *App) applyLocationResultEvent(v *LocationResult) bool {
 	// Several implementations: offer the list in a popup instead of
 	// jumping to whichever the server happened to return first.
 	if v.Method == "textDocument/implementation" && len(v.Locations) > 1 {
-		a.showImplementationList(v.Locations, v.Gen, v.Lang)
+		a.showImplementationList(v.Locations, v.Gen, v.Ext, v.Lang)
 		return true
 	}
 	return a.applyLocationResult(v.Locations[0])
@@ -705,13 +708,13 @@ type implementationTarget struct {
 // direct result and marks the request answered: the server search keeps
 // running (segment still spinning, server warming) but its reply is
 // discarded instead of reopening the popup. Dismissing does the same.
-func (a *App) showImplementationPopup(gen uint64, items []widgets.SelectItem, targets []implementationTarget, local bool, langLabel string) {
+func (a *App) showImplementationPopup(gen uint64, items []widgets.SelectItem, targets []implementationTarget, local bool, ext, langLabel string) {
 	a.navPopupGen = gen
 	title := i18n.Text("command.goToImplementation")
 	if local {
 		title = string(icons.Rune(icons.Grep)) + " " + title
-	} else if langLabel != "" {
-		title = langLabel + " " + title
+	} else if g := serverSourceGlyph(ext, langLabel); g != "" {
+		title = g + " " + title
 	}
 	a.showSelectDialogSized(title, items, "", 90, func(id string) {
 		a.markNavAnswered(gen)
@@ -728,12 +731,25 @@ func (a *App) showImplementationPopup(gen uint64, items []widgets.SelectItem, ta
 // showImplementationList presents every implementation in a popup;
 // choosing one jumps to it through the same validated path as a direct
 // result.
-func (a *App) showImplementationList(locs []lsp.Location, gen uint64, langLabel string) {
+func (a *App) showImplementationList(locs []lsp.Location, gen uint64, ext, langLabel string) {
 	items, targets := a.implementationItems(locs)
 	if len(items) == 0 {
 		return
 	}
-	a.showImplementationPopup(gen, items, targets, false, langLabel)
+	a.showImplementationPopup(gen, items, targets, false, ext, langLabel)
+}
+
+// serverSourceGlyph returns the pictogram for authoritative server
+// results: the file icon for the queried file's extension (e.g. the
+// C# glyph for .cs), falling back to the language label when the
+// extension has no specific glyph.
+func serverSourceGlyph(ext, lang string) string {
+	if ext != "" {
+		if g := fileicons.ForFile("file" + ext).Glyph; g != "" && g != "\uf4a5" {
+			return g
+		}
+	}
+	return lang
 }
 
 // localImplementationItems derives implementations from the persistent
@@ -884,14 +900,14 @@ func (a *App) requestLocation(method, path, lang string, line, col int) {
 	gen, ctx := a.beginNavRequest()
 	if method == "textDocument/implementation" {
 		if items, targets := a.localImplementationItems(path, line, col); len(items) > 1 {
-			a.showImplementationPopup(gen, items, targets, true, lang)
+			a.showImplementationPopup(gen, items, targets, true, filepath.Ext(path), lang)
 		}
 	}
 	go func() {
 		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
 		if err != nil {
 			slog.Error("lsp client", "err", err)
-			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&LocationResult{Method: method, Gen: gen, Lang: lang, Err: err}))
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&LocationResult{Method: method, Gen: gen, Lang: lang, Ext: filepath.Ext(path), Err: err}))
 			return
 		}
 		var locs []lsp.Location
@@ -906,9 +922,9 @@ func (a *App) requestLocation(method, path, lang string, line, col int) {
 		}
 		if reqErr != nil {
 			slog.Error("lsp "+method, "err", reqErr)
-			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&LocationResult{Method: method, Gen: gen, Lang: lang, Err: reqErr}))
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&LocationResult{Method: method, Gen: gen, Lang: lang, Ext: filepath.Ext(path), Err: reqErr}))
 			return
 		}
-		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&LocationResult{Method: method, Gen: gen, Lang: lang, Locations: locs}))
+		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&LocationResult{Method: method, Gen: gen, Lang: lang, Ext: filepath.Ext(path), Locations: locs}))
 	}()
 }
