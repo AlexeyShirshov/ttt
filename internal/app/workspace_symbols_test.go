@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -846,6 +847,9 @@ func TestApplyLocationResultAnsweredImplDiscarded(t *testing.T) {
 // While the persistent index is still building, a ripgrep scan of type
 // declarations previews goto-symbol results.
 func TestRipgrepDeclarationSymbolsAndPreviewApply(t *testing.T) {
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("ripgrep not installed")
+	}
 	a := prepareListenTestApp(t)
 	root := t.TempDir()
 	write := func(rel, body string) string {
