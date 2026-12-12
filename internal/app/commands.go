@@ -126,6 +126,19 @@ func FormatKeyBinding(key string, modifiers tcell.ModMask) string {
 func RegisterEscapeDismissers(app *App) {
 	app.Root.EscapeDismissers = []func() bool{
 		func() bool {
+			// From a non-terminal bottom-panel tab (references,
+			// diagnostics, output), Escape always returns focus to the
+			// editor on the first press — editor-side dismissals below
+			// must not swallow it while the panel has the keyboard.
+			// The terminal keeps Escape for the shell (raw-key path).
+			if app.BottomPanel != nil && app.BottomPanel.ActivePanel != "terminal" &&
+				app.Root.Focused == app.BottomPanel.ActiveWidget() {
+				app.FocusEditor()
+				return true
+			}
+			return false
+		},
+		func() bool {
 			// Escape also cancels a suggestion still on its way, so it only
 			// consumes the key when a popup was showing.
 			active := app.IsAutocompleteActive()

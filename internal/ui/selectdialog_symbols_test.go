@@ -92,6 +92,26 @@ func TestSymbolPaletteRowShowsKindIcon(t *testing.T) {
 	}
 }
 
+// The provenance marker renders at the right end of the input row.
+func TestSymbolPaletteSourceMarker(t *testing.T) {
+	p := NewSymbolDialogWidget()
+	p.SetSymbols([]PaletteItem{{ID: "0", Label: "Widget", Detail: "Widget.cs:1"}})
+	p.SetSymbolSource(string(icons.Rune(icons.Grep)))
+
+	grid := makeGrid(160, 40)
+	p.Render(NewRenderSurface(grid, Rect{W: 160, H: 40}))
+	if text := gridText(grid); !strings.Contains(text, "⌕") {
+		t.Fatalf("source marker not rendered:\n%s", text)
+	}
+
+	p.SetSymbolSource("C#")
+	grid = makeGrid(160, 40)
+	p.Render(NewRenderSurface(grid, Rect{W: 160, H: 40}))
+	if text := gridText(grid); !strings.Contains(text, "C#") {
+		t.Fatalf("server source marker not rendered:\n%s", text)
+	}
+}
+
 func TestSymbolPaletteLoadingRowAndActivation(t *testing.T) {
 	p := NewSymbolDialogWidget()
 	p.SetSymbolsLoading(true)

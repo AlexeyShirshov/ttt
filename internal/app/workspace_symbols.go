@@ -155,6 +155,7 @@ type workspaceSymbolSearchState struct {
 	storePath    string
 	roots        []string
 	csharp       bool
+	langLabel    string
 	currentQuery string
 }
 
@@ -176,6 +177,7 @@ func (a *App) ShowWorkspaceSymbolSearch() {
 	var serverKey, workDir string
 	csharp := false
 	ok := false
+	langLabel := lang
 	if path != "" {
 		serverKey, _, ok = a.lspResolve(path, lang)
 	}
@@ -183,6 +185,7 @@ func (a *App) ShowWorkspaceSymbolSearch() {
 		workDir = a.lspWorkDirFor(path, lang)
 		csharp = lang == "csharp" || strings.EqualFold(filepath.Ext(path), ".cs")
 	} else if anchor, root, found := a.workspaceCSharpAnchor(); found {
+		langLabel = "C#"
 		// No C# document needs to be open: a solution, project, or C# source
 		// anywhere in the workspace starts the server for that root. The
 		// seed path only carries the .cs extension the server's languages
@@ -214,6 +217,7 @@ func (a *App) ShowWorkspaceSymbolSearch() {
 		workDir:   workDir,
 		task:      NewTask[WorkspaceSymbolsResult](a, asynctask.TaskOptions{Delay: workspaceSymbolQueryDelay}),
 		csharp:    csharp,
+		langLabel: langLabel,
 	}
 	if a.Workspace != nil {
 		state.roots = a.Workspace.Paths()
@@ -351,6 +355,7 @@ func (a *App) scheduleWorkspaceSymbolQuery(state *workspaceSymbolSearchState, qu
 	if strings.TrimSpace(query) == "" {
 		state.shown = nil
 		state.palette.SetSymbols(nil)
+		state.palette.SetSymbolSource("")
 		state.palette.SetSymbolsLoading(false)
 		return
 	}
@@ -411,6 +416,7 @@ func (a *App) applyLiveWorkspaceSymbols(state *workspaceSymbolSearchState, resul
 		state.cacheSymbols = shown
 	}
 	state.palette.SetSymbols(items)
+	state.palette.SetSymbolSource(state.serverSourceLabel())
 	a.LogOutput("info", "lsp:"+state.serverKey, fmt.Sprintf("workspace symbol search returned %d symbols", len(shown)))
 	a.mergeSymbolsIntoIndex(state, shown)
 }
@@ -425,6 +431,7 @@ func (a *App) applyLocalSymbolResults(state *workspaceSymbolSearchState, query s
 			shown := workspaceSymbolsFromRecords(recs)
 			state.shown = shown
 			state.palette.SetSymbols(a.workspaceSymbolPaletteItemsFromShown(shown))
+			state.palette.SetSymbolSource(localSymbolSource())
 			return true
 		}
 	}
@@ -436,10 +443,27 @@ func (a *App) applyLocalSymbolResults(state *workspaceSymbolSearchState, query s
 		if len(refined) > 0 {
 			state.shown = refined
 			state.palette.SetSymbols(a.workspaceSymbolPaletteItemsFromShown(refined))
+			state.palette.SetSymbolSource(state.serverSourceLabel())
 			return true
 		}
 	}
 	return false
+}
+
+// localSymbolSource is the provenance marker for results answered
+// locally (persistent index or ripgrep preview) rather than by the
+// language server.
+func localSymbolSource() string {
+	return string(icons.Rune(icons.Grep))
+}
+
+// serverSourceLabel is the provenance marker for authoritative server
+// results: the session's language label (e.g. "C#").
+func (s *workspaceSymbolSearchState) serverSourceLabel() string {
+	if s.langLabel != "" {
+		return s.langLabel
+	}
+	return "LSP"
 }
 
 // scheduleRipgrepPreview scans type declarations with ripgrep for a
@@ -470,6 +494,7 @@ func (a *App) applyRipgrepPreview(state *workspaceSymbolSearchState, generation 
 	}
 	state.shown = shown
 	state.palette.SetSymbols(a.workspaceSymbolPaletteItemsFromShown(shown))
+	state.palette.SetSymbolSource(localSymbolSource())
 	// The server query is still in flight; keep its spinner state.
 	state.palette.SetSymbolsLoading(true)
 	a.updateActivityTick()
