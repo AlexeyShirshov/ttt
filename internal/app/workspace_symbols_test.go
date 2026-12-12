@@ -975,9 +975,9 @@ func TestProjectAutoWarmupEnabled(t *testing.T) {
 		}
 	}
 
-	// No project file: global default (true) applies.
-	if !a.projectAutoWarmupEnabled(root) {
-		t.Fatal("want enabled by default without a project override")
+	// No project file: global default (off) applies.
+	if a.projectAutoWarmupEnabled(root) {
+		t.Fatal("want disabled by default without a project override")
 	}
 
 	// Global off, no override: still off (cached per root, so use a fresh root).
@@ -986,6 +986,13 @@ func TestProjectAutoWarmupEnabled(t *testing.T) {
 	if a.projectAutoWarmupEnabled(root2) {
 		t.Fatal("want disabled by the global setting")
 	}
+
+	// Global on, no override: enabled.
+	*a.Settings.LSP.AutoWarmup = true
+	if !a.projectAutoWarmupEnabled(t.TempDir()) {
+		t.Fatal("want enabled by the global setting")
+	}
+	*a.Settings.LSP.AutoWarmup = false
 
 	// Project override wins over the global setting.
 	writeProject(`{"lsp":{"autoWarmup":true}}`)

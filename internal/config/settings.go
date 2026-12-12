@@ -134,14 +134,14 @@ type LSPSettings struct {
 	NotifyMissingServer *bool                      `json:"notifyMissingServer,omitempty"`
 	NotifyAvailability  *bool                      `json:"notifyAvailability,omitempty"`
 	// AutoWarmup starts the background warm-up search once a server's
-	// projects finish loading. A workspace can override it per project
-	// via .ttt/settings.json in its root.
+	// projects finish loading. Off by default; enable globally here or
+	// per project via .ttt/settings.json in the workspace root.
 	AutoWarmup *bool `json:"autoWarmup,omitempty"`
 }
 
-// AutoWarmupEnabled reports whether automatic warm-up is on (default true).
+// AutoWarmupEnabled reports whether automatic warm-up is on (default off).
 func (l LSPSettings) AutoWarmupEnabled() bool {
-	return l.AutoWarmup == nil || *l.AutoWarmup
+	return l.AutoWarmup != nil && *l.AutoWarmup
 }
 
 func (l LSPSettings) ShouldNotifyAvailability() bool {
