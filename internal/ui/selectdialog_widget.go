@@ -309,7 +309,11 @@ func (p *SelectDialogWidget) Render(surface Surface) {
 
 	p.inputX = boxX + 1
 	p.inputY = boxY + 1
-	renderPanelInput(surface, p.Input, p.inputX, p.inputY, boxW-2)
+	inputW := boxW - 2
+	if p.mode == paletteSymbolMode && p.symbolSource != "" {
+		inputW -= textwidth.String(p.symbolSource) + 1
+	}
+	renderPanelInput(surface, p.Input, p.inputX, p.inputY, inputW)
 	if p.mode == paletteSymbolMode && p.symbolSource != "" {
 		w := textwidth.String(p.symbolSource)
 		surface.DrawText(boxX+boxW-2-w, p.inputY, p.symbolSource, boxX+boxW-1, term.StyleMuted)

@@ -131,6 +131,8 @@ func TestReopeningTinyPanelResetsSize(t *testing.T) {
 
 // Toggling the bottom panel open lands keyboard focus in its active tab.
 func TestToggleBottomPanelFocusesActivePanelWidget(t *testing.T) {
+	config.OverrideConfigDir = t.TempDir()
+	t.Cleanup(func() { config.OverrideConfigDir = "" })
 	a := buildTestApp(t, config.DefaultSettings())
 	a.ToggleBottomPanel()
 	if !a.ContentSplit.ShowBottom {

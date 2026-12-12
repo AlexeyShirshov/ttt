@@ -48,6 +48,9 @@ func (a *App) DismissDialog() {
 		if a.symbolSearch.task != nil {
 			a.releaseTask(a.symbolSearch.task)
 		}
+		if a.symbolSearch.previewTask != nil {
+			a.releaseTask(a.symbolSearch.previewTask)
+		}
 		a.symbolSearch = nil
 	}
 	a.approvalDialog = nil

@@ -479,6 +479,8 @@ func TestApplyLiveWorkspaceSymbolsSetsItemsAndDropsStale(t *testing.T) {
 // document open, a project in the workspace is enough to start the search
 // (and with it the language server) rooted at that workspace.
 func TestShowWorkspaceSymbolSearchStartsFromWorkspaceAnchor(t *testing.T) {
+	config.OverrideConfigDir = t.TempDir()
+	t.Cleanup(func() { config.OverrideConfigDir = "" })
 	a := prepareListenTestApp(t)
 	t.Cleanup(a.CloseTasks)
 	dir := t.TempDir()
@@ -1030,6 +1032,7 @@ func TestProjectAutoWarmupEnabled(t *testing.T) {
 		t.Fatal("want the project override (true) to win over the global setting")
 	}
 
+	*a.Settings.LSP.AutoWarmup = true
 	writeProject(`{"lsp":{"autoWarmup":false}}`)
 	a.projectLSPCache = nil
 	if a.projectAutoWarmupEnabled(root) {

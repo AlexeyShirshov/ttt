@@ -326,8 +326,14 @@ func (a *App) startSymbolIndexScan(state *workspaceSymbolSearchState) {
 		cur.store = result.store
 		cur.storePath = path
 		cur.index = result.index
-		if cur.currentQuery != "" {
-			a.applyLocalSymbolResults(cur, cur.currentQuery)
+		// Install the index always, but only publish its preview while
+		// the server query for the current text is still pending: a
+		// scan finishing after the authoritative reply must not
+		// replace it with local matches.
+		if cur.currentQuery != "" && cur.cacheQuery != cur.currentQuery {
+			if a.applyLocalSymbolResults(cur, cur.currentQuery) {
+				cur.palette.SetSymbolsLoading(true)
+			}
 		}
 	})
 }
@@ -363,6 +369,12 @@ func (a *App) scheduleWorkspaceSymbolQuery(state *workspaceSymbolSearchState, qu
 		state.palette.SetSymbols(nil)
 		state.palette.SetSymbolSource("")
 		state.palette.SetSymbolsLoading(false)
+		if state.task != nil {
+			state.task.Stop()
+		}
+		if state.previewTask != nil {
+			state.previewTask.Stop()
+		}
 		return
 	}
 	// Local answers (persistent index, then the last server reply) show
@@ -672,6 +684,31 @@ func workspaceSymbolsFromRecords(records []symbolindex.Record) []lsp.WorkspaceSy
 	return out
 }
 
+// enrichableIndexPath reports whether a server-returned path belongs in
+// the local index: a .cs file under a workspace root that the scan
+// policy would index (not hidden, not built-in or configured excluded).
+// Authoritative rows stay visible regardless; this filters only what
+// gets folded into the local store.
+func (a *App) enrichableIndexPath(roots []string, path string) bool {
+	if !strings.EqualFold(filepath.Ext(path), ".cs") {
+		return false
+	}
+	excluded := warmupExcludeSet(a.effectiveScanExcludes(roots))
+	for _, root := range roots {
+		rel, err := filepath.Rel(root, path)
+		if err != nil || strings.HasPrefix(rel, "..") {
+			continue
+		}
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			if skippedWarmupDir(part, excluded) {
+				return false
+			}
+		}
+		return true
+	}
+	return false
+}
+
 // mergeSymbolsIntoIndex folds authoritative server symbols into the
 // persistent store (records the text scan may have missed or placed
 // slightly differently) and saves when anything actually changed.
@@ -682,7 +719,7 @@ func (a *App) mergeSymbolsIntoIndex(state *workspaceSymbolSearchState, shown []l
 	records := make([]symbolindex.Record, 0, len(shown))
 	for _, sym := range shown {
 		path, ok := lsp.FilePathFromURI(sym.Location.URI)
-		if !ok {
+		if !ok || !a.enrichableIndexPath(state.roots, path) {
 			continue
 		}
 		records = append(records, symbolindex.Record{
