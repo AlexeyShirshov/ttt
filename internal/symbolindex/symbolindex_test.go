@@ -116,6 +116,7 @@ func TestScanIncrementalAndInvalidation(t *testing.T) {
 	aPath := write("A.cs", "public class A { public void M1() {} }\n")
 	bPath := write("B.cs", "public class B { public void M2() {} }\n")
 	write(filepath.Join("obj", "Skip.cs"), "public class Skip { public void M3() {} }\n")
+	write(filepath.Join(".pdca", "baseline", "Copy.cs"), "public class Copy { public void M4() {} }\n")
 
 	store := NewStore()
 	stats, err := Scan(context.Background(), []string{root}, store)
@@ -127,6 +128,9 @@ func TestScanIncrementalAndInvalidation(t *testing.T) {
 	}
 	if got := names(store.Records()); len(got) != 4 {
 		t.Fatalf("records = %v, want A/M1/B/M2", got)
+	}
+	if got := names(store.Records()); contains(got, "Copy") || contains(got, "M4") {
+		t.Fatalf("records = %v, want hidden .pdca sources skipped", got)
 	}
 
 	path := StorePath(t.TempDir(), []string{root})

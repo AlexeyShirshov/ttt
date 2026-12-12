@@ -160,9 +160,11 @@ func (s *Store) Merge(records []Record) bool {
 	return changed
 }
 
+// skippedDirs are non-hidden build/vendor directories never indexed.
+// Hidden directories are skipped too (see Scan): their sources are not
+// part of the build, so indexing them surfaces duplicate symbols whose
+// files no language server has loaded.
 var skippedDirs = map[string]bool{
-	".git":         true,
-	".vs":          true,
 	"bin":          true,
 	"obj":          true,
 	"node_modules": true,
@@ -194,7 +196,7 @@ func Scan(ctx context.Context, roots []string, store *Store) (ScanStats, error) 
 				return ctxErr
 			}
 			if entry.IsDir() {
-				if path != root && skippedDirs[entry.Name()] {
+				if path != root && (skippedDirs[entry.Name()] || strings.HasPrefix(entry.Name(), ".")) {
 					return filepath.SkipDir
 				}
 				return nil
