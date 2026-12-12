@@ -90,6 +90,46 @@ func serverForKey(key string) string {
 	return key
 }
 
+// AnyStarting reports whether any root of any server is still starting.
+// Safe to call from the UI.
+func (m *Manager) AnyStarting() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, s := range m.states {
+		if s == ServerStarting {
+			return true
+		}
+	}
+	return false
+}
+
+// ProjectInitPending reports whether any root of the server is still
+// loading its opened projects (Roslyn). Safe to call from the UI.
+func (m *Manager) ProjectInitPending(server string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	server = strings.ToLower(server)
+	for key, start := range m.servers {
+		if serverForKey(key) == server && start.client != nil && start.client.ProjectInitializationPending() {
+			return true
+		}
+	}
+	return false
+}
+
+// AnyProjectInitPending reports whether any client's projects are still
+// loading. Safe to call from the UI.
+func (m *Manager) AnyProjectInitPending() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, start := range m.servers {
+		if start.client != nil && start.client.ProjectInitializationPending() {
+			return true
+		}
+	}
+	return false
+}
+
 // State reports the current state of a server. Safe to call from the UI.
 func (m *Manager) State(server string) ServerState {
 	m.mu.Lock()

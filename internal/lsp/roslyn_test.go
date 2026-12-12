@@ -326,3 +326,40 @@ func TestFindRoslynWorkspaceStopsWhenCanceled(t *testing.T) {
 		t.Errorf("err = %v, want context.Canceled", err)
 	}
 }
+
+func TestFindCSharpAnchorPrefersSolutionThenProjectThenSource(t *testing.T) {
+	write := func(root, rel string) {
+		t.Helper()
+		writeMarkerFile(t, filepath.Join(root, rel))
+	}
+
+	withSolution := resolvedTempDir(t)
+	write(withSolution, "App.sln")
+	write(withSolution, filepath.Join("src", "App.csproj"))
+	write(withSolution, filepath.Join("src", "Program.cs"))
+	anchor, root, ok := FindCSharpAnchor(context.Background(), []string{withSolution})
+	if !ok || anchor != filepath.Join(withSolution, "App.sln") || root != withSolution {
+		t.Fatalf("anchor = %q root = %q ok = %v, want the solution at the root", anchor, root, ok)
+	}
+
+	withProject := resolvedTempDir(t)
+	write(withProject, "Lib.csproj")
+	write(withProject, "Program.cs")
+	anchor, root, ok = FindCSharpAnchor(context.Background(), []string{withProject})
+	if !ok || anchor != filepath.Join(withProject, "Lib.csproj") || root != withProject {
+		t.Fatalf("anchor = %q root = %q ok = %v, want the project at the root", anchor, root, ok)
+	}
+
+	sourceOnly := resolvedTempDir(t)
+	write(sourceOnly, filepath.Join("deep", "Only.cs"))
+	anchor, root, ok = FindCSharpAnchor(context.Background(), []string{sourceOnly})
+	if !ok || anchor != filepath.Join(sourceOnly, "deep", "Only.cs") || root != sourceOnly {
+		t.Fatalf("anchor = %q root = %q ok = %v, want the nested source file", anchor, root, ok)
+	}
+
+	empty := resolvedTempDir(t)
+	write(empty, "readme.txt")
+	if anchor, root, ok := FindCSharpAnchor(context.Background(), []string{empty}); ok {
+		t.Fatalf("anchor = %q root = %q, want no anchor in a workspace without C#", anchor, root)
+	}
+}

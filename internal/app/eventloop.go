@@ -398,7 +398,7 @@ func RunEventLoop(
 					execRequest = v.Lifecycle
 				}
 			case *LocationResult:
-				if len(v.Locations) > 0 && app.applyLocationResult(v.Locations[0]) {
+				if app.applyLocationResultEvent(v) {
 					syncStatus()
 				}
 			case *RenameResult:
@@ -430,10 +430,8 @@ func RunEventLoop(
 			case *WorkspaceSymbolsResult:
 				app.applyWorkspaceSymbolsResult(v)
 			case *ReferencesResult:
-				if len(v.Locations) > 0 {
-					app.ShowReferences(v.Locations)
-				} else {
-					app.StatusNotify(i18n.Text("status.noReferencesFound"))
+				if app.applyReferencesResult(v) {
+					syncStatus()
 				}
 			case *FormattingResult:
 				app.applyFormattingResult(v)
@@ -453,6 +451,9 @@ func RunEventLoop(
 				app.LogOutput(v.Level, v.Source, v.Message)
 			case *LSPStateChanged:
 				app.SyncLanguageSegment()
+				app.updateActivityTick()
+			case *activityTick:
+				app.handleActivityTick(v)
 			case *RepoOpResult:
 				app.HandleRepoOpResult(v)
 			case *RepositoryStatusResult:

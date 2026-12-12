@@ -11,6 +11,9 @@ import (
 
 type LocationResult struct {
 	Locations []lsp.Location
+	Method    string
+	Err       error
+	Gen       uint64
 }
 
 type DiagnosticsResult struct {
@@ -43,6 +46,8 @@ type FormattingResult struct {
 
 type ReferencesResult struct {
 	Locations []lsp.Location
+	Err       error
+	Gen       uint64
 }
 
 type RenameResult struct {

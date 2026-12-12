@@ -41,6 +41,15 @@ type Client struct {
 	rangeFormatting     bool
 	workspaceSymbols    bool
 
+	// Roslyn loads opened solutions/projects asynchronously and answers
+	// workspace/symbol with an empty list until it reports
+	// workspace/projectInitializationComplete; awaitProjectInitialization
+	// gates the query on that signal.
+	projectInitDone       chan struct{}
+	projectInitOnce       sync.Once
+	projectInitAwaited    atomic.Bool
+	projectInitWaitLogged atomic.Bool
+
 	hooks ClientHooks
 
 	OnDiagnostics       func(params PublishDiagnosticsParams)
@@ -95,7 +104,7 @@ func NewClient(command []string, workDir string, hooks ClientHooks) (*Client, er
 }
 
 func newClient(r io.Reader, w io.Writer, hooks ClientHooks) *Client {
-	c := &Client{hooks: hooks}
+	c := &Client{hooks: hooks, projectInitDone: make(chan struct{})}
 	c.configure(nil, nil)
 	// Closing stdin is the only way to release a write blocked on a server
 	// that stopped reading, so keep it when the transport supports it.
@@ -144,6 +153,10 @@ func (c *Client) handleClose(err error) {
 
 func (c *Client) handleNotification(method string, params json.RawMessage) {
 	slog.Debug("lsp notification", "method", method)
+	if method == "workspace/projectInitializationComplete" {
+		c.projectInitOnce.Do(func() { close(c.projectInitDone) })
+		return
+	}
 	if method == "textDocument/publishDiagnostics" && c.OnDiagnostics != nil {
 		var p PublishDiagnosticsParams
 		if err := json.Unmarshal(params, &p); err == nil {
@@ -163,6 +176,15 @@ func (c *Client) answer(method string, params json.RawMessage) (any, error) {
 		result := make([]any, len(p.Items))
 		for i, item := range p.Items {
 			result[i] = configurationSection(c.settings, item.Section)
+			if result[i] == nil && isRoslynRefAssemblySearchSection(item.Section) {
+				// The standalone Roslyn server has no indexed symbol search:
+				// with the server default (true) every workspace/symbol query
+				// enumerates metadata symbols of all referenced assemblies
+				// and takes minutes on large solutions. Workspace goto
+				// targets the user's own sources, so default it off; an
+				// explicit user setting above still wins.
+				result[i] = false
+			}
 		}
 		return result, nil
 	case "workspace/applyEdit":
@@ -190,6 +212,11 @@ func (c *Client) answer(method string, params json.RawMessage) (any, error) {
 	return nil, &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "method not supported: " + method}
 }
 
+func isRoslynRefAssemblySearchSection(section string) bool {
+	return section == "csharp|symbol_search.dotnet_search_reference_assemblies" ||
+		section == "visual_basic|symbol_search.dotnet_search_reference_assemblies"
+}
+
 func (c *Client) cancelRequest(id int) {
 	// A server not reading stdin must not prevent cancellation from returning.
 	go func() {
@@ -206,11 +233,19 @@ func (c *Client) call(method string, params any) (json.RawMessage, error) {
 func (c *Client) callContext(ctx context.Context, method string, params any) (json.RawMessage, error) {
 	timeout := requestTimeout
 	if method == "initialize" {
-		timeout = defaultInitializationTimeout
-		if c.initializationTimeout > 0 {
-			timeout = c.initializationTimeout
-		}
+		timeout = c.initializeTimeout()
 	}
+	return c.callContextTimeout(ctx, method, params, timeout)
+}
+
+func (c *Client) initializeTimeout() time.Duration {
+	if c.initializationTimeout > 0 {
+		return c.initializationTimeout
+	}
+	return defaultInitializationTimeout
+}
+
+func (c *Client) callContextTimeout(ctx context.Context, method string, params any, timeout time.Duration) (json.RawMessage, error) {
 	timeoutCtx, cancel := context.WithTimeoutCause(ctx, timeout, errRequestTimeout)
 	defer cancel()
 	result, err := c.conn.Call(timeoutCtx, method, params)
@@ -222,7 +257,11 @@ func (c *Client) callContext(ctx context.Context, method string, params any) (js
 
 var requestTimeout = 10 * time.Second
 
-var defaultInitializationTimeout = 30 * time.Second
+// defaultInitializationTimeout bounds the initialize handshake. A cold
+// .NET/Roslyn server under load legitimately takes far longer than the
+// interactive budget, and the manager caches a failed start for the
+// session, so a short timeout here poisons the server until restart.
+var defaultInitializationTimeout = 60 * time.Second
 
 var errRequestTimeout = errors.New("lsp request timeout")
 
@@ -290,7 +329,7 @@ func configurationSection(settings any, section string) any {
 }
 
 func (c *Client) initialize(ctx context.Context, rootURI string) error {
-	result, err := c.callContext(ctx, "initialize", InitializeParams{
+	result, err := c.callContextTimeout(ctx, "initialize", InitializeParams{
 		ProcessID:             os.Getpid(),
 		RootURI:               rootURI,
 		InitializationOptions: c.initializationOptions,
@@ -331,7 +370,7 @@ func (c *Client) initialize(ctx context.Context, rootURI string) error {
 				// server's workspaceSymbolProvider advertisement, not on this.
 			},
 		},
-	})
+	}, c.initializeTimeout())
 	if err != nil {
 		return fmt.Errorf("initialize: %w", err)
 	}
@@ -581,11 +620,30 @@ func (c *Client) TypeDefinition(uri string, line, col int) ([]Location, error) {
 	return c.locationRequest("textDocument/typeDefinition", uri, line, col)
 }
 
+// locationRequestTimeout bounds definition-family requests. The first one
+// after a cold Roslyn load pays semantic-model creation for the document,
+// which routinely exceeds the interactive 10s budget.
+var locationRequestTimeout = 60 * time.Second
+
+// solutionWideRequestTimeout bounds searches that scan every loaded
+// project (implementations of a type, find-all-references). The first
+// such search after a cold load builds semantic models solution-wide
+// and routinely takes minutes — the same scale as workspace/symbol —
+// far beyond point-lookup budgets.
+var solutionWideRequestTimeout = 5 * time.Minute
+
 func (c *Client) locationRequest(method, uri string, line, col int) ([]Location, error) {
-	result, err := c.call(method, TextDocumentPositionParams{
+	if err := c.awaitProjectInitialization(context.Background()); err != nil {
+		return nil, err
+	}
+	timeout := locationRequestTimeout
+	if method == "textDocument/implementation" {
+		timeout = solutionWideRequestTimeout
+	}
+	result, err := c.callContextTimeout(context.Background(), method, TextDocumentPositionParams{
 		TextDocument: TextDocumentIdentifier{URI: uri},
 		Position:     Position{Line: line, Character: col},
-	})
+	}, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -695,11 +753,14 @@ func (c *Client) Rename(uri string, line, col int, newName string) (*WorkspaceEd
 }
 
 func (c *Client) References(uri string, line, col int, includeDeclaration bool) ([]Location, error) {
-	result, err := c.call("textDocument/references", ReferenceParams{
+	if err := c.awaitProjectInitialization(context.Background()); err != nil {
+		return nil, err
+	}
+	result, err := c.callContextTimeout(context.Background(), "textDocument/references", ReferenceParams{
 		TextDocument: TextDocumentIdentifier{URI: uri},
 		Position:     Position{Line: line, Character: col},
 		Context:      ReferenceContext{IncludeDeclaration: includeDeclaration},
-	})
+	}, solutionWideRequestTimeout)
 	if err != nil {
 		return nil, err
 	}
@@ -733,20 +794,45 @@ func (c *Client) SupportsWorkspaceSymbols() bool {
 	return c.workspaceSymbols
 }
 
+// workspaceSymbolRequestTimeout bounds a single workspace/symbol call. It
+// is far above the interactive requestTimeout because the first query after
+// a cold Roslyn load can queue behind project loading/indexing for minutes;
+// the caller's context (dialog typing/dismissal) still cancels it promptly.
+var workspaceSymbolRequestTimeout = 5 * time.Minute
+
 // WorkspaceSymbols searches symbols across the project. A server that did not
 // advertise workspaceSymbolProvider is never asked, as the protocol requires.
 func (c *Client) WorkspaceSymbols(ctx context.Context, query string) ([]WorkspaceSymbol, error) {
 	if !c.workspaceSymbols {
 		return nil, nil
 	}
-	result, err := c.callContext(ctx, "workspace/symbol", WorkspaceSymbolParams{Query: query})
+	if err := c.awaitProjectInitialization(ctx); err != nil {
+		return nil, boundWorkspaceSymbolError(err)
+	}
+	started := time.Now()
+	safeQuery := SanitizeLSPText(query, 64)
+	c.log("info", fmt.Sprintf("workspace/symbol query %q sent", safeQuery))
+	result, err := c.callContextTimeout(ctx, "workspace/symbol", WorkspaceSymbolParams{Query: query}, workspaceSymbolRequestTimeout)
+	elapsed := time.Since(started).Round(time.Millisecond)
 	if err != nil {
+		if ctx.Err() != nil {
+			c.log("info", fmt.Sprintf("workspace/symbol query %q canceled after %s", safeQuery, elapsed))
+		} else {
+			c.log("error", fmt.Sprintf("workspace/symbol query %q failed after %s: %s", safeQuery, elapsed, SanitizeLSPText(err.Error(), maxWorkspaceSymbolErrorRunes)))
+		}
 		return nil, boundWorkspaceSymbolError(err)
 	}
 	if isNullResult(result) {
+		c.log("info", fmt.Sprintf("workspace/symbol query %q returned 0 symbols in %s", safeQuery, elapsed))
 		return nil, nil
 	}
-	return parseWorkspaceSymbols(result)
+	symbols, err := parseWorkspaceSymbols(result)
+	if err != nil {
+		c.log("error", fmt.Sprintf("workspace/symbol query %q failed to parse after %s: %s", safeQuery, elapsed, SanitizeLSPText(err.Error(), maxWorkspaceSymbolErrorRunes)))
+		return nil, err
+	}
+	c.log("info", fmt.Sprintf("workspace/symbol query %q returned %d symbols in %s", safeQuery, len(symbols), elapsed))
+	return symbols, nil
 }
 
 func parseDocumentSymbols(result json.RawMessage) ([]DocumentSymbol, error) {

@@ -3,6 +3,7 @@ package app
 import (
 	"log/slog"
 	"strings"
+	"time"
 
 	"github.com/eugenioenko/ttt/internal/i18n"
 	"github.com/eugenioenko/ttt/internal/lsp"
@@ -48,23 +49,70 @@ func (a *App) RequestReferences(path, lang string, line, col int) {
 	}
 	col = a.lspColumn(path, line, col)
 	workDir := a.lspWorkDirFor(path, lang)
+	gen := a.beginNavRequest()
 	go func() {
 		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
 		if err != nil {
 			slog.Error("lsp client", "err", err)
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Err: err}))
 			return
 		}
 		locs, err := client.References(FileURI(path), line, col, true)
 		if err != nil {
 			slog.Error("lsp references", "err", err)
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Err: err}))
 			return
 		}
-		if len(locs) > 0 {
-			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Locations: locs}))
-		} else {
-			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{}))
-		}
+		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Locations: locs}))
 	}()
+}
+
+// beginNavRequest marks a definition-family or references request in
+// flight: the status-bar segment shows it from the press until its
+// result lands instead of leaving a cold server load looking like a
+// hang. It returns the request's generation.
+func (a *App) beginNavRequest() uint64 {
+	a.navRequestGen++
+	gen := a.navRequestGen
+	a.navRequestPending = true
+	a.navRequestStartedAt = time.Now()
+	a.syncNavRequestSegment()
+	a.updateActivityTick()
+	return gen
+}
+
+// finishNavRequest reports whether gen is the current request and, when
+// it is, clears the pending segment. A stale result is ignored entirely
+// so it neither jumps nor clears a newer request's indicator.
+func (a *App) finishNavRequest(gen uint64) bool {
+	if gen != 0 && gen != a.navRequestGen {
+		return false
+	}
+	if gen != 0 && a.navRequestPending {
+		a.navRequestPending = false
+		a.syncNavRequestSegment()
+		a.updateActivityTick()
+	}
+	return true
+}
+
+// applyReferencesResult applies a find-references reply: open the panel
+// on locations, otherwise say so — an empty or failed reply must not
+// leave the panel's previous contents looking like the answer.
+func (a *App) applyReferencesResult(v *ReferencesResult) bool {
+	if !a.finishNavRequest(v.Gen) {
+		return false
+	}
+	if v.Err != nil {
+		a.StatusWarn(lsp.SanitizeLSPText(v.Err.Error(), maxWorkspaceSymbolErrorRunes))
+		return false
+	}
+	if len(v.Locations) == 0 {
+		a.StatusNotify(i18n.Text("status.noReferencesFound"))
+		return false
+	}
+	a.ShowReferences(v.Locations)
+	return true
 }
 
 func (a *App) ShowReferences(locs []lsp.Location) {
@@ -93,6 +141,31 @@ func (a *App) ShowReferences(locs []lsp.Location) {
 	if !a.ContentSplit.ShowBottom {
 		a.ShowBottomPanel()
 	}
+}
+
+// applyLocationResultEvent applies a definition-family reply: jump on a
+// location, otherwise say so — an empty or failed reply must not look like
+// the keypress was ignored.
+func (a *App) applyLocationResultEvent(v *LocationResult) bool {
+	if !a.finishNavRequest(v.Gen) {
+		return false
+	}
+	if v.Err != nil {
+		a.StatusWarn(lsp.SanitizeLSPText(v.Err.Error(), maxWorkspaceSymbolErrorRunes))
+		return false
+	}
+	if len(v.Locations) == 0 {
+		switch v.Method {
+		case "textDocument/implementation":
+			a.StatusNotify(i18n.Text("status.noImplementationFound"))
+		case "textDocument/typeDefinition":
+			a.StatusNotify(i18n.Text("status.noTypeDefinitionFound"))
+		default:
+			a.StatusNotify(i18n.Text("status.noDefinitionFound"))
+		}
+		return false
+	}
+	return a.applyLocationResult(v.Locations[0])
 }
 
 // applyLocationResult jumps to the first location of a completed
@@ -143,10 +216,12 @@ func (a *App) requestLocation(method, path, lang string, line, col int) {
 	}
 	col = a.lspColumn(path, line, col)
 	workDir := a.lspWorkDirFor(path, lang)
+	gen := a.beginNavRequest()
 	go func() {
 		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
 		if err != nil {
 			slog.Error("lsp client", "err", err)
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&LocationResult{Method: method, Gen: gen, Err: err}))
 			return
 		}
 		var locs []lsp.Location
@@ -161,10 +236,9 @@ func (a *App) requestLocation(method, path, lang string, line, col int) {
 		}
 		if reqErr != nil {
 			slog.Error("lsp "+method, "err", reqErr)
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&LocationResult{Method: method, Gen: gen, Err: reqErr}))
 			return
 		}
-		if len(locs) > 0 {
-			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&LocationResult{Locations: locs}))
-		}
+		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&LocationResult{Method: method, Gen: gen, Locations: locs}))
 	}()
 }

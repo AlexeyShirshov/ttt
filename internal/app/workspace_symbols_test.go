@@ -3,16 +3,23 @@ package app
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode"
 
+	"github.com/eugenioenko/ttt/internal/asynctask"
+	"github.com/eugenioenko/ttt/internal/config"
+	"github.com/eugenioenko/ttt/internal/i18n"
 	"github.com/eugenioenko/ttt/internal/jsonrpc"
 	"github.com/eugenioenko/ttt/internal/lsp"
+	"github.com/eugenioenko/ttt/internal/symbolindex"
+	"github.com/eugenioenko/ttt/internal/ui"
 	"github.com/eugenioenko/ttt/internal/workspace"
 )
 
@@ -375,5 +382,345 @@ func TestWorkspaceSymbolSelectionFailureNoticeBounded(t *testing.T) {
 		if strings.ContainsAny(msg, "\n\r") || !strings.Contains(msg, "Failed to open") {
 			t.Errorf("editor log (%s) %q must stay in one field and keep the failure readable", captured.source, msg)
 		}
+	}
+}
+
+// TestLiveWorkspaceSymbolQueryErrorStaysInDialog drives the live search
+// task with an unconfigured server key: typing schedules one query carrying
+// the current generation, and the packed client error delivery keeps the
+// dialog open with the failure shown in the list row (and logged), instead
+// of closing the search on a transient server error.
+func TestLiveWorkspaceSymbolQueryErrorStaysInDialog(t *testing.T) {
+	a := prepareListenTestApp(t)
+	t.Cleanup(a.CloseTasks)
+	dir := t.TempDir()
+	a.Workspace = workspace.New([]string{dir})
+	palette := ui.NewSymbolDialogWidget()
+	state := &workspaceSymbolSearchState{palette: palette, serverKey: "fake", workDir: dir}
+	var work, delivery []func()
+	a.tasks.post = func(fn func()) error { delivery = append(delivery, fn); return nil }
+	state.task = NewTask[WorkspaceSymbolsResult](a, asynctask.TaskOptions{
+		Run: func(fn func()) { work = append(work, fn) },
+	})
+	a.symbolSearch = state
+	palette.OnSymbolQuery = func(query string) { a.scheduleWorkspaceSymbolQuery(state, query) }
+	a.ShowDialog(palette)
+	a.LspManager = lsp.NewManager(&a.Settings.LSP)
+
+	palette.Input.SetText("Target")
+	if state.generation != 1 {
+		t.Fatalf("generation = %d, want 1 after first query", state.generation)
+	}
+	if !state.task.Pending() {
+		t.Fatal("typing did not schedule a workspace symbol query")
+	}
+	if len(work) != 1 {
+		t.Fatalf("captured query runs = %d, want 1", len(work))
+	}
+	work[0]()
+	if len(delivery) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(delivery))
+	}
+	delivery[0]()
+	t.Logf("after delivery: generation=%d searchOpen=%v notice=%q overlays=%d topIsPalette=%v",
+		state.generation, a.symbolSearch != nil, a.Status.Notification, len(a.Root.Overlays),
+		a.Root.TopOverlayWidget() == palette)
+	if a.symbolSearch == nil {
+		t.Fatal("error delivery must keep the live search open with the failure shown")
+	}
+	if !strings.Contains(palette.SymbolError(), "no LSP server command configured") {
+		t.Fatalf("dialog error = %q, want the packed client failure", palette.SymbolError())
+	}
+	if a.Status.Notification == "" {
+		t.Fatal("error delivery produced no notice")
+	}
+	a.dismissWorkspaceSymbolSearch()
+}
+
+// TestApplyLiveWorkspaceSymbolsSetsItemsAndDropsStale proves the delivery
+// guard: a result from a superseded generation never reaches the palette,
+// the current generation populates items in server order with the validated
+// shown list kept for selection.
+func TestApplyLiveWorkspaceSymbolsSetsItemsAndDropsStale(t *testing.T) {
+	a := prepareListenTestApp(t)
+	t.Cleanup(a.CloseTasks)
+	dir := t.TempDir()
+	a.Workspace = workspace.New([]string{dir})
+	palette := ui.NewSymbolDialogWidget()
+	state := &workspaceSymbolSearchState{palette: palette, serverKey: "fake", workDir: dir, generation: 7}
+	a.symbolSearch = state
+	a.ShowDialog(palette)
+
+	target := filepath.Join(dir, "target.go")
+	zero := lsp.Position{Line: 2, Character: 9}
+	sym := lsp.WorkspaceSymbol{
+		Name:          "Target",
+		ContainerName: "Pkg",
+		Location:      lsp.Location{URI: lsp.FileURI(target), Range: lsp.Range{Start: zero, End: zero}},
+	}
+	a.applyLiveWorkspaceSymbols(state, WorkspaceSymbolsResult{Generation: 6, Symbols: []lsp.WorkspaceSymbol{sym}})
+	if len(palette.Items) != 0 {
+		t.Fatalf("stale generation applied to palette: %+v", palette.Items)
+	}
+	a.applyLiveWorkspaceSymbols(state, WorkspaceSymbolsResult{Generation: 7, Symbols: []lsp.WorkspaceSymbol{sym}})
+	if len(palette.Items) != 1 || palette.Items[0].Label != "Target" || palette.Items[0].Detail != "Pkg · target.go:3" {
+		t.Fatalf("items = %+v, want one Target row with container/path detail", palette.Items)
+	}
+	if len(state.shown) != 1 || state.shown[0].Name != "Target" {
+		t.Fatalf("shown = %+v, want the validated Target record", state.shown)
+	}
+}
+
+// TestShowWorkspaceSymbolSearchStartsFromWorkspaceAnchor: with no C#
+// document open, a project in the workspace is enough to start the search
+// (and with it the language server) rooted at that workspace.
+func TestShowWorkspaceSymbolSearchStartsFromWorkspaceAnchor(t *testing.T) {
+	a := prepareListenTestApp(t)
+	t.Cleanup(a.CloseTasks)
+	dir := t.TempDir()
+	for name, body := range map[string]string{
+		"Test.csproj": "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+		"Target.cs":   "public static class TargetClass { public static void TargetMethod() {} }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a.Workspace = workspace.New([]string{dir})
+	a.LspManager = lsp.NewManager(&config.LSPSettings{Servers: map[string]config.LSPServerConfig{
+		"roslyn": {
+			Command:   []string{"roslyn-language-server", "--stdio"},
+			Languages: map[string]string{".cs": "csharp"},
+		},
+	}})
+
+	a.ShowWorkspaceSymbolSearch()
+	if a.symbolSearch == nil {
+		t.Fatal("workspace symbol search did not open without an active C# file")
+	}
+	if a.symbolSearch.serverKey != "roslyn" || a.symbolSearch.workDir != dir {
+		t.Fatalf("search = server %q workDir %q, want roslyn rooted at the workspace %q",
+			a.symbolSearch.serverKey, a.symbolSearch.workDir, dir)
+	}
+	if a.Root.TopOverlayWidget() != a.symbolSearch.palette {
+		t.Fatal("symbol palette is not the top overlay")
+	}
+	a.dismissWorkspaceSymbolSearch()
+}
+
+// TestLiveWorkspaceSymbolRefinementUsesCacheWhileRefreshing: after a
+// successful reply, extending its query shows the locally filtered cache at
+// once (one CreateBatch row) while the authoritative server refresh is
+// still scheduled; a failing refresh keeps the cached refinement on screen.
+func TestLiveWorkspaceSymbolRefinementUsesCacheWhileRefreshing(t *testing.T) {
+	a := prepareListenTestApp(t)
+	t.Cleanup(a.CloseTasks)
+	dir := t.TempDir()
+	a.Workspace = workspace.New([]string{dir})
+	a.LspManager = lsp.NewManager(&config.LSPSettings{Servers: map[string]config.LSPServerConfig{
+		"fake": {Command: []string{"missing-fake-lsp"}},
+	}})
+	palette := ui.NewSymbolDialogWidget()
+	state := &workspaceSymbolSearchState{palette: palette, serverKey: "fake", workDir: dir}
+	var work, delivery []func()
+	a.tasks.post = func(fn func()) error { delivery = append(delivery, fn); return nil }
+	state.task = NewTask[WorkspaceSymbolsResult](a, asynctask.TaskOptions{
+		Run: func(fn func()) { work = append(work, fn) },
+	})
+	a.symbolSearch = state
+	palette.OnSymbolQuery = func(query string) { a.scheduleWorkspaceSymbolQuery(state, query) }
+	a.ShowDialog(palette)
+
+	zero := lsp.Position{Line: 4, Character: 23}
+	state.cacheQuery = "CreateBa"
+	state.cacheSymbols = []lsp.WorkspaceSymbol{
+		workspaceSymbol("CreateBatch", lsp.FileURI(filepath.Join(dir, "Target.cs")), zero, zero),
+		workspaceSymbol("CreateBar", lsp.FileURI(filepath.Join(dir, "Other.cs")), zero, zero),
+	}
+
+	palette.Input.SetText("CreateBatch")
+	if len(palette.Items) != 1 || palette.Items[0].Label != "CreateBatch" {
+		t.Fatalf("items = %+v, want the locally refined CreateBatch row before any server reply", palette.Items)
+	}
+	if len(state.shown) != 1 || state.shown[0].Name != "CreateBatch" {
+		t.Fatalf("shown = %+v, want the refined cached record selected/scrollable", state.shown)
+	}
+	if !palette.SymbolsLoading() {
+		t.Fatal("authoritative refresh was not scheduled after the cached refinement")
+	}
+	if len(work) != 1 {
+		t.Fatalf("captured refresh runs = %d, want 1", len(work))
+	}
+	work[0]()
+	if len(delivery) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(delivery))
+	}
+	delivery[0]()
+	if len(palette.Items) != 1 || palette.Items[0].Label != "CreateBatch" {
+		t.Fatalf("items = %+v, want the cached refinement kept after the refresh error", palette.Items)
+	}
+	a.dismissWorkspaceSymbolSearch()
+}
+
+// TestLiveWorkspaceSymbolQueryUsesIndexWhileRefreshing: with a persistent
+// index present, typing shows indexed matches immediately (before any
+// server reply) while the authoritative server refresh is still scheduled.
+func TestLiveWorkspaceSymbolQueryUsesIndexWhileRefreshing(t *testing.T) {
+	a := prepareListenTestApp(t)
+	t.Cleanup(a.CloseTasks)
+	dir := t.TempDir()
+	a.Workspace = workspace.New([]string{dir})
+	a.LspManager = lsp.NewManager(&config.LSPSettings{Servers: map[string]config.LSPServerConfig{
+		"fake": {Command: []string{"missing-fake-lsp"}},
+	}})
+	palette := ui.NewSymbolDialogWidget()
+	state := &workspaceSymbolSearchState{palette: palette, serverKey: "fake", workDir: dir}
+	var work, delivery []func()
+	a.tasks.post = func(fn func()) error { delivery = append(delivery, fn); return nil }
+	state.task = NewTask[WorkspaceSymbolsResult](a, asynctask.TaskOptions{
+		Run: func(fn func()) { work = append(work, fn) },
+	})
+	a.symbolSearch = state
+	palette.OnSymbolQuery = func(query string) { a.scheduleWorkspaceSymbolQuery(state, query) }
+	a.ShowDialog(palette)
+
+	state.index = symbolindex.Build([]symbolindex.Record{
+		{Name: "CreateBatch", Kind: symbolindex.KindMethod, Container: "Widget", Path: filepath.Join(dir, "Target.cs"), Line: 4, Col: 23, EndLine: 4, EndCol: 34},
+		{Name: "CreateBar", Kind: symbolindex.KindMethod, Container: "Widget", Path: filepath.Join(dir, "Other.cs"), Line: 4, Col: 23, EndLine: 4, EndCol: 32},
+	})
+
+	palette.Input.SetText("CreateBatch")
+	if len(palette.Items) != 1 || palette.Items[0].Label != "CreateBatch" {
+		t.Fatalf("items = %+v, want the indexed CreateBatch row before any server reply", palette.Items)
+	}
+	if len(state.shown) != 1 || state.shown[0].Name != "CreateBatch" {
+		t.Fatalf("shown = %+v, want the indexed record selectable immediately", state.shown)
+	}
+	if !palette.SymbolsLoading() {
+		t.Fatal("authoritative refresh was not scheduled after the indexed result")
+	}
+	if len(work) != 1 {
+		t.Fatalf("captured refresh runs = %d, want 1", len(work))
+	}
+	work[0]()
+	if len(delivery) != 1 {
+		t.Fatalf("deliveries = %d, want 1", len(delivery))
+	}
+	delivery[0]()
+	if len(palette.Items) != 1 || palette.Items[0].Label != "CreateBatch" {
+		t.Fatalf("items = %+v, want the indexed refinement kept after the refresh error", palette.Items)
+	}
+	a.dismissWorkspaceSymbolSearch()
+}
+
+// An empty or failed definition reply must say so in the status bar
+// instead of looking like the keypress was ignored.
+func TestApplyLocationResultEventReportsEmptyAndError(t *testing.T) {
+	a := prepareListenTestApp(t)
+
+	if a.applyLocationResultEvent(&LocationResult{Method: "textDocument/definition"}) {
+		t.Fatal("empty definition reply reported a jump")
+	}
+	if got := a.Status.Notification; got != i18n.Text("status.noDefinitionFound") {
+		t.Fatalf("notification = %q, want the no-definition notice", got)
+	}
+
+	if a.applyLocationResultEvent(&LocationResult{Method: "textDocument/implementation"}) {
+		t.Fatal("empty implementation reply reported a jump")
+	}
+	if got := a.Status.Notification; got != i18n.Text("status.noImplementationFound") {
+		t.Fatalf("notification = %q, want the no-implementation notice", got)
+	}
+
+	if a.applyLocationResultEvent(&LocationResult{
+		Method: "textDocument/definition",
+		Err:    errors.New("LSP request textDocument/definition timed out"),
+	}) {
+		t.Fatal("failed definition reply reported a jump")
+	}
+	if got := a.Status.Notification; !strings.Contains(got, "timed out") {
+		t.Fatalf("notification = %q, want the failure reason shown", got)
+	}
+}
+
+// The status bar shows the in-flight definition request from the press
+// until its result lands; a stale (superseded) result neither jumps nor
+// clears the newer request's indicator.
+func TestNavRequestSegmentShowsWhilePendingAndClearsOnResult(t *testing.T) {
+	a := prepareListenTestApp(t)
+	navText := func() string {
+		for _, seg := range a.Status.RightSegments() {
+			if seg.ID == "lsp-request" {
+				return seg.Text
+			}
+		}
+		return "<missing>"
+	}
+
+	a.navRequestGen = 2
+	a.navRequestPending = true
+	a.navRequestStartedAt = time.Now()
+	a.syncNavRequestSegment()
+	if got := navText(); !strings.Contains(got, i18n.Text("status.lspLoading")) {
+		t.Fatalf("segment = %q, want the loading text while the request is pending", got)
+	}
+
+	a.applyLocationResultEvent(&LocationResult{Method: "textDocument/definition", Gen: 1})
+	if !a.navRequestPending {
+		t.Fatal("stale result cleared the newer pending request")
+	}
+
+	a.applyLocationResultEvent(&LocationResult{Method: "textDocument/definition", Gen: 2})
+	if a.navRequestPending {
+		t.Fatal("current result did not clear the pending request")
+	}
+	if got := navText(); got != "" {
+		t.Fatalf("segment = %q, want cleared after the result", got)
+	}
+	if got := a.Status.Notification; got != i18n.Text("status.noDefinitionFound") {
+		t.Fatalf("notification = %q, want the no-definition notice", got)
+	}
+}
+
+// A find-references reply follows the same lifecycle: the segment shows
+// from the press, a stale reply is ignored, and an empty or failed reply
+// says so instead of leaving the panel's previous contents in place.
+func TestApplyReferencesResultLifecycle(t *testing.T) {
+	a := prepareListenTestApp(t)
+
+	gen := a.beginNavRequest()
+	if !a.navRequestPending {
+		t.Fatal("beginNavRequest did not mark the request pending")
+	}
+
+	if a.applyReferencesResult(&ReferencesResult{Gen: gen + 1}) {
+		t.Fatal("stale references reply reported success")
+	}
+	if !a.navRequestPending {
+		t.Fatal("stale references reply cleared the pending request")
+	}
+
+	if a.applyReferencesResult(&ReferencesResult{Gen: gen}) {
+		t.Fatal("empty references reply reported success")
+	}
+	if a.navRequestPending {
+		t.Fatal("empty references reply did not clear the pending request")
+	}
+	if got := a.Status.Notification; got != i18n.Text("status.noReferencesFound") {
+		t.Fatalf("notification = %q, want the no-references notice", got)
+	}
+
+	gen = a.beginNavRequest()
+	if a.applyReferencesResult(&ReferencesResult{
+		Gen: gen,
+		Err: errors.New("LSP request textDocument/references timed out"),
+	}) {
+		t.Fatal("failed references reply reported success")
+	}
+	if a.navRequestPending {
+		t.Fatal("failed references reply did not clear the pending request")
+	}
+	if got := a.Status.Notification; !strings.Contains(got, "timed out") {
+		t.Fatalf("notification = %q, want the failure reason shown", got)
 	}
 }

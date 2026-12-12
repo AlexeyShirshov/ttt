@@ -17,6 +17,7 @@ import (
 	"github.com/eugenioenko/ttt/internal/lsp"
 	"github.com/eugenioenko/ttt/internal/plugin"
 	"github.com/eugenioenko/ttt/internal/render"
+	"github.com/eugenioenko/ttt/internal/symbolindex"
 	"github.com/eugenioenko/ttt/internal/term"
 	"github.com/eugenioenko/ttt/internal/ui"
 	"github.com/eugenioenko/ttt/internal/update"
@@ -100,6 +101,36 @@ type App struct {
 	findRefresh   *asynctask.Task[struct{}]
 	findStale     bool
 	quickOpen     *quickOpenState
+	symbolSearch  *workspaceSymbolSearchState
+	// App-level persistent symbol index cache, shared across search
+	// dialogs and deliberately decoupled from any one dialog's lifetime:
+	// closing the dialog never cancels its scan.
+	symbolIndex       *symbolindex.Index
+	symbolStore       *symbolindex.Store
+	symbolStorePath   string
+	symbolIndexKey    string
+	symbolIndexTask   *asynctask.Task[symbolIndexResult]
+	symbolIndexActive bool
+	// activityTickGen/activityTickPending drive the periodic redraw that
+	// animates loading indicators (symbol search row, LSP status segment)
+	// while work is in flight; see lsp_status.go.
+	activityTickGen     uint64
+	activityTickPending bool
+	// Pending definition-family request shown in the status bar from the
+	// moment F12 is pressed until its result lands, so a cold server load
+	// never looks like a hang.
+	navRequestGen       uint64
+	navRequestPending   bool
+	navRequestStartedAt time.Time
+	// Cached C# workspace anchor for the status segment; recomputed only
+	// when the workspace root set changes.
+	anchorCacheKey      string
+	anchorPath          string
+	anchorRoot          string
+	anchorFound         bool
+	anchorCheckedAt     time.Time
+	anchorRefreshTask   *asynctask.Task[anchorRefreshResult]
+	anchorRefreshActive bool
 
 	Changes                   *ChangesPanel
 	Repository                *RepositoryState

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 )
 
 // Roslyn does not load a project from rootUri: it keeps files covered by no
@@ -92,7 +93,9 @@ func (c *Client) OpenRoslynWorkspace(ctx context.Context, root string) error {
 	}
 	switch {
 	case solution != "":
+		c.projectInitAwaited.Store(true)
 		if err := c.notifyContext(ctx, "solution/open", roslynSolutionParams{Solution: FileURI(solution)}); err != nil {
+			c.projectInitAwaited.Store(false)
 			return fmt.Errorf("solution/open: %w", err)
 		}
 		c.log("info", "loading solution "+solution)
@@ -101,7 +104,9 @@ func (c *Client) OpenRoslynWorkspace(ctx context.Context, root string) error {
 		for i, project := range projects {
 			uris[i] = FileURI(project)
 		}
+		c.projectInitAwaited.Store(true)
 		if err := c.notifyContext(ctx, "project/open", roslynProjectsParams{Projects: uris}); err != nil {
+			c.projectInitAwaited.Store(false)
 			return fmt.Errorf("project/open: %w", err)
 		}
 		c.log("info", fmt.Sprintf("loading %d project(s)", len(projects)))
@@ -109,6 +114,108 @@ func (c *Client) OpenRoslynWorkspace(ctx context.Context, root string) error {
 		c.log("info", "no .sln or .csproj found under "+root)
 	}
 	return nil
+}
+
+// projectInitializationTimeout bounds how long a workspace/symbol query
+// waits for Roslyn to finish loading opened projects. It is a var so tests
+// can shrink it.
+var projectInitializationTimeout = 3 * time.Minute
+
+// ProjectInitializationPending reports whether an opened Roslyn
+// solution/project is still loading (opened, but the completion signal has
+// not arrived). The status bar uses it to show loading instead of ready.
+func (c *Client) ProjectInitializationPending() bool {
+	if c == nil || !c.projectInitAwaited.Load() {
+		return false
+	}
+	select {
+	case <-c.projectInitDone:
+		return false
+	default:
+		return true
+	}
+}
+
+// awaitProjectInitialization blocks until Roslyn reports its opened
+// solutions/projects loaded (workspace/projectInitializationComplete).
+// Until then workspace/symbol answers with an empty list rather than an
+// error, so a query issued right after solution/open races the load. A
+// timeout proceeds with the query anyway (older servers may never send the
+// notification); context cancellation aborts.
+func (c *Client) awaitProjectInitialization(ctx context.Context) error {
+	if c == nil || !c.projectInitAwaited.Load() {
+		return nil
+	}
+	select {
+	case <-c.projectInitDone:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	default:
+	}
+	if c.projectInitWaitLogged.CompareAndSwap(false, true) {
+		c.log("info", "waiting for Roslyn project initialization before workspace/symbol")
+	}
+	timer := time.NewTimer(projectInitializationTimeout)
+	defer timer.Stop()
+	select {
+	case <-c.projectInitDone:
+		c.projectInitWaitLogged.Store(false)
+		c.log("info", "Roslyn project initialization complete")
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		c.projectInitWaitLogged.Store(false)
+		c.log("info", "timed out waiting for Roslyn project initialization; querying anyway")
+		return nil
+	}
+}
+
+// FindCSharpAnchor locates a C# seed for starting the Roslyn server when no
+// C# document is open: a solution at or above the root, then a solution,
+// project, or C# source below it. It returns the anchor and the workspace
+// root that contains it.
+func FindCSharpAnchor(ctx context.Context, roots []string) (anchor, root string, ok bool) {
+	for _, r := range roots {
+		if r == "" {
+			continue
+		}
+		if solution, err := solutionAtOrAbove(ctx, r); err == nil && solution != "" {
+			return solution, r, true
+		}
+		if found := directProjectFiles(r, isSolutionFile); len(found) > 0 {
+			return found[0], r, true
+		}
+		if found := directProjectFiles(r, isProjectFile); len(found) > 0 {
+			return found[0], r, true
+		}
+		if found := directProjectFiles(r, isCSharpFile); len(found) > 0 {
+			return found[0], r, true
+		}
+		solutions, err := findProjectFiles(ctx, r, isSolutionFile, 1)
+		if err != nil {
+			return "", "", false
+		}
+		if len(solutions) > 0 {
+			return solutions[0], r, true
+		}
+		projects, err := findProjectFiles(ctx, r, isProjectFile, 1)
+		if err != nil {
+			return "", "", false
+		}
+		if len(projects) > 0 {
+			return projects[0], r, true
+		}
+		files, err := findProjectFiles(ctx, r, isCSharpFile, 1)
+		if err != nil {
+			return "", "", false
+		}
+		if len(files) > 0 {
+			return files[0], r, true
+		}
+	}
+	return "", "", false
 }
 
 // FindRoslynWorkspace prefers a solution next to root or in one of its
@@ -219,4 +326,8 @@ func isSolutionFile(name string) bool {
 
 func isProjectFile(name string) bool {
 	return strings.HasSuffix(strings.ToLower(name), ".csproj")
+}
+
+func isCSharpFile(name string) bool {
+	return strings.HasSuffix(strings.ToLower(name), ".cs")
 }

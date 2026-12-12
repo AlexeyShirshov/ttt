@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/eugenioenko/ttt/internal/command"
 	"github.com/eugenioenko/ttt/internal/i18n"
@@ -22,6 +23,7 @@ const (
 	paletteFileMode
 	paletteGoToLineMode
 	paletteHelpMode
+	paletteSymbolMode
 )
 
 const (
@@ -62,6 +64,10 @@ type SelectDialogWidget struct {
 	inputX            int
 	inputY            int
 	mode              paletteMode
+	symbolsLoading    bool
+	loadingSince      time.Time
+	symbolQuery       string
+	symbolError       string
 	files             []PaletteFile
 	filesRequested    bool
 	filesLoading      bool
@@ -75,6 +81,8 @@ type SelectDialogWidget struct {
 	OnGoToLine        func(line int)
 	OnDismiss         func()
 	OnRequestFiles    func()
+	OnSymbolQuery     func(query string)
+	OnSymbolSelect    func(id string)
 	OnSelectionChange func(id string)
 	Borders           *term.BorderSet
 	Icons             string
@@ -101,6 +109,70 @@ func NewSelectDialogWidget(commands []command.Command) *SelectDialogWidget {
 	}
 	p.filter()
 	return p
+}
+
+// NewSymbolDialogWidget creates a palette locked to symbol search: typed
+// text is a server query (OnSymbolQuery), results are supplied back through
+// SetSymbols in server order, and activation reports the item ID through
+// OnSymbolSelect. Unlike the multi-mode palette, ">", ":" and "?" prefixes
+// have no special meaning here.
+func NewSymbolDialogWidget() *SelectDialogWidget {
+	p := &SelectDialogWidget{mode: paletteSymbolMode}
+	p.Input = newPanelInput()
+	p.Input.Config.Prefix = " "
+	p.Input.Config.Placeholder = i18n.Text("lsp.symbolSearchHint")
+	p.Input.Config.OnChange = func(text string) {
+		p.filter()
+	}
+	p.filter()
+	return p
+}
+
+// SetSymbols replaces the symbol results and clears the loading state.
+func (p *SelectDialogWidget) SetSymbols(items []PaletteItem) {
+	if p.mode != paletteSymbolMode {
+		return
+	}
+	p.Items = items
+	p.symbolsLoading = false
+	p.loadingSince = time.Time{}
+	p.symbolError = ""
+	p.Selected = 0
+	p.scrollOffset = 0
+	p.notifySelectionChange()
+}
+
+// SetSymbolsLoading marks a symbol query in flight; the list keeps its
+// previous results and shows the loading row only while the list is empty.
+// The loading clock starts on the first true transition and keeps running
+// across follow-up queries, so the row reads as continuous work.
+func (p *SelectDialogWidget) SetSymbolsLoading(loading bool) {
+	if loading && !p.symbolsLoading {
+		p.loadingSince = time.Now()
+	}
+	if loading {
+		p.symbolError = ""
+	}
+	if !loading {
+		p.loadingSince = time.Time{}
+	}
+	p.symbolsLoading = loading
+}
+
+// SetSymbolError shows a query failure in the empty list row instead of
+// closing the dialog, so a transient server error keeps the search context.
+func (p *SelectDialogWidget) SetSymbolError(message string) {
+	p.symbolError = message
+}
+
+// SymbolError returns the currently shown query failure, if any.
+func (p *SelectDialogWidget) SymbolError() string {
+	return p.symbolError
+}
+
+// SymbolsLoading reports whether a symbol query is in flight.
+func (p *SelectDialogWidget) SymbolsLoading() bool {
+	return p.symbolsLoading
 }
 
 func (p *SelectDialogWidget) SetRecentCommands(ids []string) {
@@ -149,6 +221,9 @@ func (p *SelectDialogWidget) calculateLayout(sw, sh int) selectDialogLayout {
 		}
 		itemRows := len(p.Items)
 		if p.mode == paletteFileMode && p.filesLoading {
+			itemRows = 1
+		}
+		if p.mode == paletteSymbolMode && len(p.Items) == 0 && (p.symbolsLoading || strings.TrimSpace(p.symbolQuery) != "") {
 			itemRows = 1
 		}
 		if p.mode == paletteHelpMode && p.helpQuery != "" && itemRows == 0 {
@@ -248,6 +323,22 @@ func (p *SelectDialogWidget) Render(surface Surface) {
 	}
 	if p.mode == paletteFileMode && p.filesLoading && visibleItems > 0 {
 		surface.DrawText(boxX+2, boxY+3, i18n.Text("general.loading"), contentRight-1, term.StyleMuted)
+	}
+	if p.mode == paletteSymbolMode && len(p.Items) == 0 && visibleItems > 0 {
+		if p.symbolsLoading {
+			elapsed := time.Since(p.loadingSince)
+			text := string(widgets.SpinnerRune(elapsed)) + " " + i18n.Text("general.loading")
+			surface.DrawText(boxX+2, boxY+3, text, contentRight-1, term.StyleMuted)
+		} else if p.symbolError != "" {
+			surface.DrawText(boxX+2, boxY+3, p.symbolError, contentRight-1, term.StyleDanger)
+		} else if strings.TrimSpace(p.symbolQuery) != "" {
+			surface.DrawText(boxX+2, boxY+3, i18n.Text("status.noWorkspaceSymbolsFound"), contentRight-1, term.StyleMuted)
+		}
+	}
+	// A refresh over an already populated list shows only the spinner, on
+	// the divider row, so the results stay put and the box never resizes.
+	if p.mode == paletteSymbolMode && p.symbolsLoading && len(p.Items) > 0 && boxW > 4 {
+		surface.SetCell(boxX+boxW-2, boxY+2, term.Cell{Ch: widgets.SpinnerRune(time.Since(p.loadingSince)), Style: term.StyleMuted})
 	}
 	if p.mode == paletteHelpMode && p.helpQuery != "" && len(p.Items) == 0 && visibleItems > 0 {
 		y := boxY + 3
@@ -472,6 +563,12 @@ func (p *SelectDialogWidget) activateItem(item PaletteItem) {
 		}
 		return
 	}
+	if p.mode == paletteSymbolMode {
+		if p.OnSymbolSelect != nil {
+			p.OnSymbolSelect(item.ID)
+		}
+		return
+	}
 	if p.mode == paletteCommandMode {
 		if p.OnExecute != nil {
 			p.OnExecute(item.ID)
@@ -503,6 +600,14 @@ func (p *SelectDialogWidget) notifySelectionChange() {
 
 func (p *SelectDialogWidget) filter() {
 	text := p.Input.Text()
+	if p.mode == paletteSymbolMode {
+		p.symbolQuery = text
+		if p.OnSymbolQuery != nil {
+			p.OnSymbolQuery(text)
+		}
+		p.notifySelectionChange()
+		return
+	}
 	if strings.HasPrefix(text, ">") {
 		p.mode = paletteCommandMode
 		p.activeHelpTopic = ""

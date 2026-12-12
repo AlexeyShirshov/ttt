@@ -9,17 +9,24 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/eugenioenko/ttt/internal/asynctask"
+	"github.com/eugenioenko/ttt/internal/config"
 	"github.com/eugenioenko/ttt/internal/i18n"
 	"github.com/eugenioenko/ttt/internal/lsp"
+	"github.com/eugenioenko/ttt/internal/symbolindex"
+	"github.com/eugenioenko/ttt/internal/ui"
 	"github.com/eugenioenko/ttt/internal/widgets"
 
 	"github.com/gdamore/tcell/v3"
 )
 
 type WorkspaceSymbolsResult struct {
-	Symbols []lsp.WorkspaceSymbol
-	Err     error
+	Symbols    []lsp.WorkspaceSymbol
+	Err        error
+	Generation uint64
+	Query      string
 }
 
 // maxWorkspaceSymbolPickerEntries bounds the dialog entries built for one
@@ -38,19 +45,440 @@ const (
 	maxWorkspaceSymbolErrorRunes = 512
 )
 
-// ShowWorkspaceSymbolSearch prompts for a query, then asks the active file's
-// language server for workspace/symbol matches.
+// The debounce is deliberately human-scale: on a slow server every fired
+// query costs minutes and abandoned searches keep consuming it, so typing
+// pauses under half a second must not launch one.
+const workspaceSymbolQueryDelay = 500 * time.Millisecond
+
+// workspaceCSharpAnchor returns a C# seed file and its workspace root for
+// starting the Roslyn server when no C# document is the resolution context
+// (no file open, or a non-C# file active). Positive results are cached per
+// workspace root set; negative results expire quickly so a project created
+// while the editor runs is still found.
+func (a *App) workspaceCSharpAnchor() (string, string, bool) {
+	if a.Workspace == nil {
+		return "", "", false
+	}
+	roots := a.Workspace.Paths()
+	key := strings.Join(roots, "\x00")
+	if a.anchorCacheKey != key || (!a.anchorFound && time.Since(a.anchorCheckedAt) >= 10*time.Second) {
+		a.anchorCacheKey = key
+		a.anchorPath, a.anchorRoot, a.anchorFound = lsp.FindCSharpAnchor(context.Background(), roots)
+		a.anchorCheckedAt = time.Now()
+	}
+	return a.anchorPath, a.anchorRoot, a.anchorFound
+}
+
+type anchorRefreshResult struct {
+	key   string
+	path  string
+	root  string
+	found bool
+}
+
+// cachedWorkspaceCSharpAnchor returns the last anchor lookup without ever
+// walking the tree on the caller's goroutine: the status-bar sync path
+// calls it on every frame, and a synchronous search there stalls startup
+// and typing on large or absent-anchor workspaces. A stale or missing
+// cache schedules one background refresh and serves the stale value.
+func (a *App) cachedWorkspaceCSharpAnchor() (string, string, bool) {
+	if a.Workspace == nil {
+		return "", "", false
+	}
+	roots := a.Workspace.Paths()
+	key := strings.Join(roots, "\x00")
+	stale := a.anchorCacheKey != key || (!a.anchorFound && time.Since(a.anchorCheckedAt) >= 10*time.Second)
+	if stale {
+		a.startAnchorRefresh(key, roots)
+		if a.anchorCacheKey != key {
+			return "", "", false
+		}
+	}
+	if a.anchorCacheKey != key {
+		return "", "", false
+	}
+	return a.anchorPath, a.anchorRoot, a.anchorFound
+}
+
+func (a *App) startAnchorRefresh(key string, roots []string) {
+	if a.anchorRefreshActive {
+		return
+	}
+	a.anchorRefreshActive = true
+	snapshot := append([]string(nil), roots...)
+	task := NewTask[anchorRefreshResult](a, asynctask.TaskOptions{})
+	a.anchorRefreshTask = task
+	task.Schedule(func(ctx context.Context) (anchorRefreshResult, error) {
+		path, root, found := lsp.FindCSharpAnchor(ctx, snapshot)
+		return anchorRefreshResult{key: key, path: path, root: root, found: found}, nil
+	}, func(result anchorRefreshResult, err error) {
+		a.anchorRefreshActive = false
+		if err != nil {
+			return
+		}
+		current := ""
+		if a.Workspace != nil {
+			current = strings.Join(a.Workspace.Paths(), "\x00")
+		}
+		if result.key != current {
+			return
+		}
+		a.anchorCacheKey = result.key
+		a.anchorPath, a.anchorRoot, a.anchorFound = result.path, result.root, result.found
+		a.anchorCheckedAt = time.Now()
+		a.SyncLanguageSegment()
+	})
+}
+
+type workspaceSymbolSearchState struct {
+	palette    *ui.SelectDialogWidget
+	task       *asynctask.Task[WorkspaceSymbolsResult]
+	serverKey  string
+	workDir    string
+	generation uint64
+	shown      []lsp.WorkspaceSymbol
+	// cacheQuery/cacheSymbols hold the last successful server reply so a
+	// refined query (its prefix extended) can be answered locally at once
+	// while the authoritative server query refreshes in the background.
+	cacheQuery   string
+	cacheSymbols []lsp.WorkspaceSymbol
+	// Persistent C# source index (symbolindex), loaded/scanned on dialog
+	// open and saved to disk; queries answer from it instantly while the
+	// server query refreshes in the background.
+	index        *symbolindex.Index
+	store        *symbolindex.Store
+	storePath    string
+	roots        []string
+	csharp       bool
+	currentQuery string
+}
+
+type symbolIndexResult struct {
+	index *symbolindex.Index
+	store *symbolindex.Store
+	stats symbolindex.ScanStats
+}
+
+// ShowWorkspaceSymbolSearch opens a live search dialog: typing a query asks
+// the active file's language server for workspace/symbol matches
+// (debounced, with the previous query cancelled) and the results appear in
+// the list as they arrive.
 func (a *App) ShowWorkspaceSymbolSearch() {
-	if a.Root.HasModalOverlay() {
+	if a.Root.HasModalOverlay() || a.symbolSearch != nil {
 		return
 	}
 	path, lang := a.editorPathLang()
-	if path == "" || lang == "" {
+	var serverKey, workDir string
+	csharp := false
+	ok := false
+	if path != "" {
+		serverKey, _, ok = a.lspResolve(path, lang)
+	}
+	if ok {
+		workDir = a.lspWorkDirFor(path, lang)
+		csharp = lang == "csharp" || strings.EqualFold(filepath.Ext(path), ".cs")
+	} else if anchor, root, found := a.workspaceCSharpAnchor(); found {
+		// No C# document needs to be open: a solution, project, or C# source
+		// anywhere in the workspace starts the server for that root. The
+		// seed path only carries the .cs extension the server's languages
+		// map keys on; it is never opened.
+		seed := anchor
+		if !strings.EqualFold(filepath.Ext(seed), ".cs") {
+			seed = filepath.Join(filepath.Dir(anchor), "anchor.cs")
+		}
+		if key, _, resolved := a.lspResolve(seed, "csharp"); resolved {
+			serverKey, workDir, ok = key, root, true
+			csharp = true
+		}
+	}
+	if !ok {
+		warnLang := lang
+		if warnLang == "" {
+			warnLang = "csharp"
+		}
+		a.StatusWarn(i18n.Format("status.languageServerIsNotConfigured", i18n.Args{"lang": warnLang}))
 		return
 	}
-	a.ShowInputDialogEx(i18n.Text("command.goToWorkspaceSymbol"), i18n.Text("lsp.symbolName"), "", i18n.Text("general.search"), func(query string) {
-		a.RequestWorkspaceSymbols(path, lang, query)
+	palette := ui.NewSymbolDialogWidget()
+	palette.Borders = a.Borders
+	palette.Icons = a.Settings.Appearance.Icons
+	palette.Input.ControlModifiers = &a.Root.ControlModifiers
+	state := &workspaceSymbolSearchState{
+		palette:   palette,
+		serverKey: serverKey,
+		workDir:   workDir,
+		task:      NewTask[WorkspaceSymbolsResult](a, asynctask.TaskOptions{Delay: workspaceSymbolQueryDelay}),
+		csharp:    csharp,
+	}
+	if a.Workspace != nil {
+		state.roots = a.Workspace.Paths()
+	}
+	state.storePath = symbolindex.StorePath(config.UserConfigDir(), state.roots)
+	if a.symbolIndex != nil && a.symbolIndexKey == symbolIndexRootsKey(state.roots) {
+		state.index = a.symbolIndex
+		state.store = a.symbolStore
+		state.storePath = a.symbolStorePath
+	}
+	a.symbolSearch = state
+	palette.OnSymbolQuery = func(query string) {
+		a.scheduleWorkspaceSymbolQuery(state, query)
+	}
+	palette.OnSymbolSelect = func(id string) {
+		idx, err := strconv.Atoi(id)
+		if err != nil || idx < 0 || idx >= len(state.shown) {
+			return
+		}
+		sym := state.shown[idx]
+		a.dismissWorkspaceSymbolSearch()
+		dest, ok := lsp.FilePathFromURI(sym.Location.URI)
+		if !ok {
+			return
+		}
+		a.applyLocationResultAt(dest, sym.Location)
+	}
+	palette.OnDismiss = func() {
+		a.dismissWorkspaceSymbolSearch()
+	}
+	a.ShowDialog(palette)
+	if state.csharp {
+		a.startSymbolIndexScan(state)
+	}
+}
+
+// startSymbolIndexScan loads the persistent C# symbol index for the
+// workspace and rescans changed sources on a background task. It runs only
+// on dialog use: file changes are picked up by the mtime/size check here,
+// never by a watcher.
+func symbolIndexRootsKey(roots []string) string {
+	return strings.Join(roots, "\x00")
+}
+
+// startSymbolIndexScan loads the persistent C# symbol index for the
+// workspace and rescans changed sources on a background task. It runs only
+// on dialog use: file changes are picked up by the mtime/size check here,
+// never by a watcher. The scan is owned by the app, not the dialog:
+// closing the search mid-scan does not cancel it, and the result lands in
+// the app-level cache for the next dialog.
+func (a *App) startSymbolIndexScan(state *workspaceSymbolSearchState) {
+	if a.symbolIndexActive {
+		return
+	}
+	roots := state.roots
+	path := state.storePath
+	if path == "" {
+		path = symbolindex.StorePath(config.UserConfigDir(), roots)
+	}
+	key := symbolIndexRootsKey(roots)
+	serverKey := state.serverKey
+	a.symbolIndexActive = true
+	task := NewTask[symbolIndexResult](a, asynctask.TaskOptions{})
+	a.symbolIndexTask = task
+	a.LogOutput("info", "lsp:"+serverKey, "building symbol index from workspace sources…")
+	task.Schedule(func(ctx context.Context) (symbolIndexResult, error) {
+		store, loadErr := symbolindex.Load(path)
+		if loadErr != nil {
+			a.LogOutputAsync("warn", "lsp:"+serverKey, "symbol index load failed, rebuilding: "+lsp.SanitizeLSPText(loadErr.Error(), maxWorkspaceSymbolErrorRunes))
+		}
+		stats, err := symbolindex.Scan(ctx, roots, store)
+		if err != nil {
+			return symbolIndexResult{}, err
+		}
+		if stats.Changed {
+			if err := store.Save(path); err != nil {
+				a.LogOutputAsync("warn", "lsp:"+serverKey, "symbol index save failed: "+lsp.SanitizeLSPText(err.Error(), maxWorkspaceSymbolErrorRunes))
+			}
+		}
+		return symbolIndexResult{index: symbolindex.Build(store.Records()), store: store, stats: stats}, nil
+	}, func(result symbolIndexResult, err error) {
+		a.symbolIndexActive = false
+		if a.symbolIndexTask == task {
+			a.symbolIndexTask = nil
+			a.releaseTask(task)
+		}
+		if err != nil {
+			a.LogOutput("warn", "lsp:"+serverKey, "symbol index scan failed: "+lsp.SanitizeLSPText(err.Error(), maxWorkspaceSymbolErrorRunes))
+			return
+		}
+		a.symbolIndex = result.index
+		a.symbolStore = result.store
+		a.symbolStorePath = path
+		a.symbolIndexKey = key
+		a.LogOutput("info", "lsp:"+serverKey, fmt.Sprintf("symbol index ready: %d symbols (%d parsed, %d reused)", result.index.Len(), result.stats.Parsed, result.stats.Reused))
+		cur := a.symbolSearch
+		if cur == nil || !cur.csharp || symbolIndexRootsKey(cur.roots) != key {
+			return
+		}
+		cur.store = result.store
+		cur.storePath = path
+		cur.index = result.index
+		if cur.currentQuery != "" {
+			a.applyLocalSymbolResults(cur, cur.currentQuery)
+		}
 	})
+}
+
+func (a *App) dismissWorkspaceSymbolSearch() {
+	state := a.symbolSearch
+	if state == nil {
+		a.DismissDialog()
+		return
+	}
+	a.symbolSearch = nil
+	if state.task != nil {
+		a.releaseTask(state.task)
+	}
+	// The index scan task is app-owned and deliberately not released here:
+	// closing the dialog must not abort a scan whose result the next
+	// dialog will reuse.
+	a.DismissDialog()
+}
+
+func (a *App) scheduleWorkspaceSymbolQuery(state *workspaceSymbolSearchState, query string) {
+	if a.symbolSearch != state || a.Root.TopOverlayWidget() != state.palette {
+		return
+	}
+	state.generation++
+	generation := state.generation
+	state.currentQuery = query
+	if strings.TrimSpace(query) == "" {
+		state.shown = nil
+		state.palette.SetSymbols(nil)
+		state.palette.SetSymbolsLoading(false)
+		return
+	}
+	// Local answers (persistent index, then the last server reply) show
+	// instantly; the server query below still runs and replaces them.
+	a.applyLocalSymbolResults(state, query)
+	state.palette.SetSymbolsLoading(true)
+	a.updateActivityTick()
+	serverKey, workDir := state.serverKey, state.workDir
+	state.task.Schedule(func(ctx context.Context) (WorkspaceSymbolsResult, error) {
+		result := WorkspaceSymbolsResult{Generation: generation, Query: query}
+		client, err := a.LspManager.ClientForLanguageCurrent(serverKey, workDir, func() bool {
+			return ctx.Err() == nil
+		})
+		if err != nil {
+			if ctx.Err() == nil {
+				slog.Error("lsp client", "err", lsp.SanitizeLSPText(err.Error(), maxWorkspaceSymbolErrorRunes))
+			}
+			result.Err = err
+			return result, nil
+		}
+		if !client.SupportsWorkspaceSymbols() {
+			result.Err = errors.New(i18n.Text("status.workspaceSymbolsNotSupported"))
+			return result, nil
+		}
+		symbols, err := client.WorkspaceSymbols(ctx, query)
+		if err != nil && ctx.Err() == nil {
+			slog.Error("lsp workspace/symbol", "err", lsp.SanitizeLSPText(err.Error(), maxWorkspaceSymbolErrorRunes))
+		}
+		result.Symbols, result.Err = symbols, err
+		return result, nil
+	}, func(result WorkspaceSymbolsResult, _ error) {
+		a.applyLiveWorkspaceSymbols(state, result)
+	})
+}
+
+func (a *App) applyLiveWorkspaceSymbols(state *workspaceSymbolSearchState, result WorkspaceSymbolsResult) {
+	if a.symbolSearch != state || result.Generation != state.generation || a.Root.TopOverlayWidget() != state.palette {
+		return
+	}
+	state.palette.SetSymbolsLoading(false)
+	a.updateActivityTick()
+	if result.Err != nil {
+		message := lsp.SanitizeLSPText(result.Err.Error(), maxWorkspaceSymbolErrorRunes)
+		a.LogOutput("error", "lsp:"+state.serverKey, "workspace symbol search failed: "+message)
+		state.palette.SetSymbolError(message)
+		a.StatusWarn(message)
+		return
+	}
+	items, shown := a.workspaceSymbolPaletteItems(result.Symbols)
+	state.shown = shown
+	if result.Query != "" {
+		state.cacheQuery = result.Query
+		state.cacheSymbols = shown
+	}
+	state.palette.SetSymbols(items)
+	a.LogOutput("info", "lsp:"+state.serverKey, fmt.Sprintf("workspace symbol search returned %d symbols", len(shown)))
+	a.mergeSymbolsIntoIndex(state, shown)
+}
+
+// applyLocalSymbolResults shows the best local answer for query — the
+// persistent index first, then a refinement of the last server reply —
+// and reports whether anything was shown. The authoritative server reply
+// replaces it when it arrives.
+func (a *App) applyLocalSymbolResults(state *workspaceSymbolSearchState, query string) bool {
+	if state.index != nil {
+		if recs := state.index.Search(query, 250); len(recs) > 0 {
+			shown := workspaceSymbolsFromRecords(recs)
+			state.shown = shown
+			state.palette.SetSymbols(a.workspaceSymbolPaletteItemsFromShown(shown))
+			return true
+		}
+	}
+	if state.cacheQuery != "" && len(state.cacheSymbols) > 0 && strings.HasPrefix(query, state.cacheQuery) {
+		refined := state.cacheSymbols
+		if query != state.cacheQuery {
+			refined = filterCachedWorkspaceSymbols(state.cacheSymbols, query)
+		}
+		if len(refined) > 0 {
+			state.shown = refined
+			state.palette.SetSymbols(a.workspaceSymbolPaletteItemsFromShown(refined))
+			return true
+		}
+	}
+	return false
+}
+
+func workspaceSymbolsFromRecords(records []symbolindex.Record) []lsp.WorkspaceSymbol {
+	out := make([]lsp.WorkspaceSymbol, len(records))
+	for i, rec := range records {
+		out[i] = lsp.WorkspaceSymbol{
+			Name:          rec.Name,
+			Kind:          lsp.SymbolKind(rec.Kind),
+			ContainerName: rec.Container,
+			Location: lsp.Location{
+				URI: lsp.FileURI(rec.Path),
+				Range: lsp.Range{
+					Start: lsp.Position{Line: rec.Line, Character: rec.Col},
+					End:   lsp.Position{Line: rec.EndLine, Character: rec.EndCol},
+				},
+			},
+		}
+	}
+	return out
+}
+
+// mergeSymbolsIntoIndex folds authoritative server symbols into the
+// persistent store (records the text scan may have missed or placed
+// slightly differently) and saves when anything actually changed.
+func (a *App) mergeSymbolsIntoIndex(state *workspaceSymbolSearchState, shown []lsp.WorkspaceSymbol) {
+	if state.store == nil || state.storePath == "" {
+		return
+	}
+	records := make([]symbolindex.Record, 0, len(shown))
+	for _, sym := range shown {
+		path, ok := lsp.FilePathFromURI(sym.Location.URI)
+		if !ok {
+			continue
+		}
+		records = append(records, symbolindex.Record{
+			Name: sym.Name, Kind: int(sym.Kind), Container: sym.ContainerName, Path: path,
+			Line: sym.Location.Range.Start.Line, Col: sym.Location.Range.Start.Character,
+			EndLine: sym.Location.Range.End.Line, EndCol: sym.Location.Range.End.Character,
+		})
+	}
+	if len(records) == 0 || !state.store.Merge(records) {
+		return
+	}
+	if err := state.store.Save(state.storePath); err != nil {
+		a.LogOutput("warn", "lsp:"+state.serverKey, "symbol index save failed: "+lsp.SanitizeLSPText(err.Error(), maxWorkspaceSymbolErrorRunes))
+		return
+	}
+	state.index = symbolindex.Build(state.store.Records())
+	if state.store == a.symbolStore {
+		a.symbolIndex = state.index
+	}
 }
 
 func (a *App) RequestWorkspaceSymbols(path, lang, query string) {
@@ -120,34 +548,79 @@ func (a *App) ShowWorkspaceSymbols(symbols []lsp.WorkspaceSymbol) {
 }
 
 func (a *App) workspaceSymbolPicker(symbols []lsp.WorkspaceSymbol) ([]widgets.SelectItem, []lsp.WorkspaceSymbol) {
-	capacity := min(len(symbols), maxWorkspaceSymbolPickerEntries)
-	items := make([]widgets.SelectItem, 0, capacity)
-	shown := make([]lsp.WorkspaceSymbol, 0, capacity)
+	shown := a.validatedWorkspaceSymbols(symbols)
+	items := make([]widgets.SelectItem, 0, len(shown))
+	for i, sym := range shown {
+		label := fmt.Sprintf("%s — %s:%d", sym.Name, a.workspaceSymbolDetail(sym), sym.Location.Range.Start.Line+1)
+		label = lsp.SanitizeLSPText(label, maxWorkspaceSymbolLabelRunes)
+		items = append(items, widgets.SelectItem{ID: strconv.Itoa(i), Label: label})
+	}
+	return items, shown
+}
+
+func (a *App) workspaceSymbolPaletteItems(symbols []lsp.WorkspaceSymbol) ([]ui.PaletteItem, []lsp.WorkspaceSymbol) {
+	shown := a.validatedWorkspaceSymbols(symbols)
+	return a.workspaceSymbolPaletteItemsFromShown(shown), shown
+}
+
+func (a *App) workspaceSymbolPaletteItemsFromShown(shown []lsp.WorkspaceSymbol) []ui.PaletteItem {
+	items := make([]ui.PaletteItem, 0, len(shown))
+	for i, sym := range shown {
+		detail := fmt.Sprintf("%s:%d", a.workspaceSymbolDetail(sym), sym.Location.Range.Start.Line+1)
+		detail = lsp.SanitizeLSPText(detail, maxWorkspaceSymbolLabelRunes)
+		items = append(items, ui.PaletteItem{ID: strconv.Itoa(i), Label: sym.Name, Detail: detail})
+	}
+	return items
+}
+
+// filterCachedWorkspaceSymbols narrows a cached reply to a refined query by
+// case-insensitive substring over name and container. It only ever runs on
+// a query that extends the cached one, where the server's match set is a
+// subset of the cached set; the authoritative server reply replaces it.
+func filterCachedWorkspaceSymbols(symbols []lsp.WorkspaceSymbol, query string) []lsp.WorkspaceSymbol {
+	needle := strings.ToLower(strings.TrimSpace(query))
+	if needle == "" {
+		return symbols
+	}
+	filtered := make([]lsp.WorkspaceSymbol, 0, len(symbols))
+	for _, sym := range symbols {
+		haystack := strings.ToLower(sym.Name + " " + sym.ContainerName)
+		if strings.Contains(haystack, needle) {
+			filtered = append(filtered, sym)
+		}
+	}
+	return filtered
+}
+
+// workspaceSymbolDetail renders the container and workspace-relative path of
+// an already validated symbol for picker rows.
+func (a *App) workspaceSymbolDetail(sym lsp.WorkspaceSymbol) string {
+	path, _ := lsp.FilePathFromURI(sym.Location.URI)
+	detail := a.workspaceSymbolPath(path)
+	if sym.ContainerName != "" {
+		detail = sym.ContainerName + " · " + detail
+	}
+	return detail
+}
+
+func (a *App) validatedWorkspaceSymbols(symbols []lsp.WorkspaceSymbol) []lsp.WorkspaceSymbol {
+	shown := make([]lsp.WorkspaceSymbol, 0, min(len(symbols), maxWorkspaceSymbolPickerEntries))
 	for i, sym := range symbols {
-		if i >= maxWorkspaceSymbolPickerRecords || len(items) >= maxWorkspaceSymbolPickerEntries {
+		if i >= maxWorkspaceSymbolPickerRecords || len(shown) >= maxWorkspaceSymbolPickerEntries {
 			break
 		}
-		path, ok := lsp.FilePathFromURI(sym.Location.URI)
-		if !ok || !workspaceSymbolRangeOK(sym.Location.Range) {
+		if _, ok := lsp.FilePathFromURI(sym.Location.URI); !ok || !workspaceSymbolRangeOK(sym.Location.Range) {
 			continue
 		}
 		name := lsp.SanitizeLSPText(sym.Name, maxWorkspaceSymbolNameRunes)
 		if name == "" {
 			continue
 		}
-		container := lsp.SanitizeLSPText(sym.ContainerName, maxWorkspaceSymbolNameRunes)
-		detail := a.workspaceSymbolPath(path)
-		if container != "" {
-			detail = container + " · " + detail
-		}
-		label := fmt.Sprintf("%s — %s:%d", name, detail, sym.Location.Range.Start.Line+1)
-		label = lsp.SanitizeLSPText(label, maxWorkspaceSymbolLabelRunes)
-		items = append(items, widgets.SelectItem{ID: strconv.Itoa(len(shown)), Label: label})
 		sym.Name = name
-		sym.ContainerName = container
+		sym.ContainerName = lsp.SanitizeLSPText(sym.ContainerName, maxWorkspaceSymbolNameRunes)
 		shown = append(shown, sym)
 	}
-	return items, shown
+	return shown
 }
 
 // workspaceSymbolRangeOK validates a range handed to the picker. The LSP
