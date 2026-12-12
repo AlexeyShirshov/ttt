@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/eugenioenko/ttt/internal/config"
 	"github.com/eugenioenko/ttt/internal/fileicons"
 	"github.com/eugenioenko/ttt/internal/i18n"
 	"github.com/eugenioenko/ttt/internal/icons"
@@ -251,8 +252,10 @@ func (a *App) projectAutoWarmupEnabled(workDir string) bool {
 // lspIdleTimeoutFor resolves the idle server lifetime for a root: the
 // per-project override wins over the global setting.
 func (a *App) lspIdleTimeoutFor(workDir string) time.Duration {
-	if v := a.projectLSP(workDir).idleTimeoutSec; v != nil && *v >= 0 {
-		return time.Duration(*v) * time.Second
+	if v := a.projectLSP(workDir).idleTimeoutSec; v != nil {
+		if d, ok := config.IdleTimeoutForSec(*v); ok {
+			return d
+		}
 	}
 	return a.Settings.LSP.IdleTimeout()
 }

@@ -147,6 +147,11 @@ func (r *ReferencesWidget) Render(surface Surface) {
 		r.scrollbar.TotalItems = len(r.Items)
 		r.scrollbar.TopItem = r.scrollTop
 		r.scrollbar.Render(surface, w-1, r.headerRows())
+	} else {
+		r.scrollbar.X, r.scrollbar.Y, r.scrollbar.Height = -1, -1, 0
+		r.scrollbar.TotalItems = len(r.Items)
+		r.scrollbar.TopItem = r.scrollTop
+		r.scrollbar.dragging = false
 	}
 }
 
@@ -196,6 +201,9 @@ func (r *ReferencesWidget) HandleEvent(ev tcell.Event) EventResult {
 		_, my := tev.Position()
 		rect := r.GetRect()
 		row := my - rect.Y - r.headerRows()
+		if row < 0 {
+			return EventIgnored
+		}
 		idx := r.scrollTop + row
 		if btn&tcell.Button1 != 0 && idx >= 0 && idx < len(r.Items) {
 			r.selected = idx

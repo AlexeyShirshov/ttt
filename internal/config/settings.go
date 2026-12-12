@@ -156,10 +156,22 @@ const DefaultIdleTimeout = 10 * time.Minute
 
 // IdleTimeout returns the idle server lifetime for these settings.
 func (l LSPSettings) IdleTimeout() time.Duration {
-	if l.IdleTimeoutSec == nil || *l.IdleTimeoutSec < 0 {
+	if l.IdleTimeoutSec == nil {
 		return DefaultIdleTimeout
 	}
-	return time.Duration(*l.IdleTimeoutSec) * time.Second
+	if d, ok := IdleTimeoutForSec(*l.IdleTimeoutSec); ok {
+		return d
+	}
+	return DefaultIdleTimeout
+}
+
+// IdleTimeoutForSec converts an idleTimeoutSec value to a duration,
+// rejecting negatives and values that would overflow time.Duration.
+func IdleTimeoutForSec(sec int) (time.Duration, bool) {
+	if sec < 0 || int64(sec) > math.MaxInt64/int64(time.Second) {
+		return 0, false
+	}
+	return time.Duration(sec) * time.Second, true
 }
 
 // AutoWarmupEnabled reports whether automatic warm-up is on (default off).

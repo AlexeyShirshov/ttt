@@ -566,7 +566,7 @@ func (s *SelectWidget) handleKey(ev *tcell.EventKey) EventResult {
 		s.notifyChange()
 		return EventConsumed
 	case tcell.KeyHome:
-		if s.Config.Collapsible && !s.open {
+		if (s.Config.Collapsible && !s.open) || ev.Modifiers() != 0 {
 			return s.input.HandleEvent(ev)
 		}
 		s.selected = 0
@@ -574,7 +574,7 @@ func (s *SelectWidget) handleKey(ev *tcell.EventKey) EventResult {
 		s.notifyChange()
 		return EventConsumed
 	case tcell.KeyEnd:
-		if s.Config.Collapsible && !s.open {
+		if (s.Config.Collapsible && !s.open) || ev.Modifiers() != 0 {
 			return s.input.HandleEvent(ev)
 		}
 		s.selected = max(0, len(s.filtered)-1)
