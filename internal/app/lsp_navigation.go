@@ -131,7 +131,7 @@ func (a *App) WarmUpLanguageServer() {
 		}
 		serverKey, workDir, targetPath = key, root, anchor
 		if !strings.EqualFold(filepath.Ext(targetPath), ".cs") {
-			targetPath = firstCSharpFile(root)
+			targetPath = firstProjectCSharpFile(root)
 		}
 		if targetPath == "" {
 			a.StatusWarn(i18n.Format("status.languageServerIsNotConfigured", i18n.Args{"lang": "csharp"}))
@@ -143,6 +143,13 @@ func (a *App) WarmUpLanguageServer() {
 		a.StatusWarn(i18n.Format("status.languageServerIsNotConfigured", i18n.Args{"lang": "csharp"}))
 		return
 	}
+	a.beginWarmup(serverKey, workDir, targetPath, line, col)
+}
+
+// beginWarmup starts one background warm-up search for a client. It
+// rides the nav-request machinery: the loading segment shows while it
+// runs, and an interactive navigation press supersedes (cancels) it.
+func (a *App) beginWarmup(serverKey, workDir, targetPath string, line, col int) {
 	gen, ctx := a.beginNavRequest()
 	go func() {
 		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
@@ -157,6 +164,45 @@ func (a *App) WarmUpLanguageServer() {
 		}
 		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&WarmupResult{Gen: gen, Err: err}))
 	}()
+}
+
+// maybeStartAutoWarmup starts the background warm-up once per ready but
+// not-yet-warmed client (see Client.Warmed), so the first interactive
+// implementations/references search is fast instead of paying the
+// cold semantic-model build then. Called from the activity tick, which
+// keeps running while any client is unwarmed.
+func (a *App) maybeStartAutoWarmup() {
+	if a.LspManager == nil || a.Root.HasModalOverlay() {
+		return
+	}
+	for _, c := range a.LspManager.UnwarmedClients() {
+		key := c.Server + "\x00" + c.WorkDir
+		if a.warmupStarted == nil {
+			a.warmupStarted = map[string]bool{}
+		}
+		if a.warmupStarted[key] {
+			continue
+		}
+		a.warmupStarted[key] = true
+		// Prefer the active file (certainly in the workspace); otherwise
+		// the first source file under the root. A generated file outside
+		// the solution would just error on the server.
+		target := ""
+		if p, lang := a.editorPathLang(); p != "" {
+			if k, _, ok := a.lspResolve(p, lang); ok && k == c.Server && filepath.Clean(a.lspWorkDirFor(p, lang)) == filepath.Clean(c.WorkDir) {
+				target = p
+			}
+		}
+		if target == "" {
+			target = firstProjectCSharpFile(c.WorkDir)
+		}
+		if target == "" {
+			continue
+		}
+		if line, col, ok := warmupTargetInLines(a.lspLines(target)); ok {
+			a.beginWarmup(c.Server, c.WorkDir, target, line, col)
+		}
+	}
 }
 
 // warmupTargetInLines finds a ubiquitous symbol to warm the server
@@ -202,6 +248,10 @@ func warmupTargetInLines(lines []string) (int, int, bool) {
 	return 0, 0, false
 }
 
+func skippedWarmupDir(name string) bool {
+	return strings.HasPrefix(name, ".") || name == "bin" || name == "obj" || name == "node_modules" || name == "artifacts" || name == "BenchmarkDotNet.Artifacts" || name == "TestResults"
+}
+
 // firstCSharpFile returns the first .cs file under root, skipping
 // hidden and build/vendor directories.
 func firstCSharpFile(root string) string {
@@ -211,11 +261,8 @@ func firstCSharpFile(root string) string {
 			return nil
 		}
 		if entry.IsDir() {
-			if path != root {
-				name := entry.Name()
-				if strings.HasPrefix(name, ".") || name == "bin" || name == "obj" || name == "node_modules" {
-					return filepath.SkipDir
-				}
+			if path != root && skippedWarmupDir(entry.Name()) {
+				return filepath.SkipDir
 			}
 			return nil
 		}
@@ -226,6 +273,83 @@ func firstCSharpFile(root string) string {
 		return nil
 	})
 	return found
+}
+
+var solutionProjectRE = regexp.MustCompile(`(?i)Path="([^"]+\.csproj)"`)
+var classicSolutionProjectRE = regexp.MustCompile(`(?i)Project\("[^"]+"\)\s*=\s*"[^"]+",\s*"([^"]+\.csproj)"`)
+
+// solutionProjectDir returns the directory of the first project listed
+// in a solution file (.slnx/.sln) directly under root, if any.
+func solutionProjectDir(root string) string {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return ""
+	}
+	var solutions []string
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if ext := strings.ToLower(filepath.Ext(e.Name())); ext == ".slnx" || ext == ".sln" {
+			solutions = append(solutions, filepath.Join(root, e.Name()))
+		}
+	}
+	sort.Strings(solutions)
+	for _, sol := range solutions {
+		data, err := os.ReadFile(sol)
+		if err != nil {
+			continue
+		}
+		re := solutionProjectRE
+		if strings.EqualFold(filepath.Ext(sol), ".sln") {
+			re = classicSolutionProjectRE
+		}
+		m := re.FindSubmatch(data)
+		if m == nil {
+			continue
+		}
+		rel := filepath.FromSlash(string(m[1]))
+		if !filepath.IsAbs(rel) {
+			rel = filepath.Join(root, rel)
+		}
+		return filepath.Dir(rel)
+	}
+	return ""
+}
+
+// firstProjectCSharpFile returns a .cs file that belongs to a project
+// under root: the first source file in the first solution project's
+// directory (so the file is in the opened solution), falling back to
+// the first project directory found by walking, then to any .cs file.
+func firstProjectCSharpFile(root string) string {
+	if dir := solutionProjectDir(root); dir != "" {
+		if f := firstCSharpFile(dir); f != "" {
+			return f
+		}
+	}
+	projDir := ""
+	_ = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if entry.IsDir() {
+			if path != root && skippedWarmupDir(entry.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if ext := strings.ToLower(filepath.Ext(entry.Name())); ext == ".csproj" || ext == ".fsproj" || ext == ".vbproj" {
+			projDir = filepath.Dir(path)
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if projDir != "" {
+		if f := firstCSharpFile(projDir); f != "" {
+			return f
+		}
+	}
+	return firstCSharpFile(root)
 }
 
 // localReferenceLocations scans the workspace roots for whole-word

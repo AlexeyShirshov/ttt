@@ -245,6 +245,7 @@ func (a *App) handleActivityTick(tick *activityTick) {
 		return
 	}
 	a.activityTickPending = false
+	a.maybeStartAutoWarmup()
 	a.SyncLanguageSegment()
 	a.syncNavRequestSegment()
 	a.updateActivityTick()

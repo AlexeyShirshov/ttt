@@ -924,6 +924,42 @@ func TestWarmupTargetInLines(t *testing.T) {
 	}
 }
 
+// Auto warm-up is a no-op when no client is ready-but-unwarmed.
+func TestMaybeStartAutoWarmupWithoutClients(t *testing.T) {
+	a := prepareListenTestApp(t)
+	a.maybeStartAutoWarmup()
+	if a.navRequestPending {
+		t.Fatal("auto warm-up started with no unwarmed clients")
+	}
+}
+
+func TestFirstProjectCSharpFileFromSolution(t *testing.T) {
+	root := t.TempDir()
+	projDir := filepath.Join(root, "src", "Proj")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "Proj.csproj"), []byte("<Project />"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(projDir, "Widget.cs")
+	if err := os.WriteFile(want, []byte("public class Widget { }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A stray source file sorting earlier must not win over the solution's project.
+	stray := filepath.Join(root, "AAA.cs")
+	if err := os.WriteFile(stray, []byte("public class Stray { }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	slnx := "<Solution><Project Path=\"src/Proj/Proj.csproj\" /></Solution>"
+	if err := os.WriteFile(filepath.Join(root, "App.slnx"), []byte(slnx), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := firstProjectCSharpFile(root); got != want {
+		t.Fatalf("firstProjectCSharpFile = %q, want the solution project's file %q", got, want)
+	}
+}
+
 // With no C# server resolvable, warm-up warns and starts nothing.
 func TestWarmUpLanguageServerWithoutServer(t *testing.T) {
 	a := prepareListenTestApp(t)
