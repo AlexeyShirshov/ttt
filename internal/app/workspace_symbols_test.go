@@ -720,6 +720,37 @@ func TestLocalImplementationItemsFromIndex(t *testing.T) {
 	}
 }
 
+// A local (ripgrep) preview shows immediately without clearing the
+// pending request; the server reply then replaces it and clears.
+func TestApplyReferencesResultLocalPreviewKeepsPending(t *testing.T) {
+	a := prepareListenTestApp(t)
+	loc := lsp.Location{URI: "file:///work/A.cs", Range: lsp.Range{
+		Start: lsp.Position{Line: 1, Character: 0},
+		End:   lsp.Position{Line: 1, Character: 1},
+	}}
+
+	gen, _ := a.beginNavRequest()
+	if !a.applyReferencesResult(&ReferencesResult{Gen: gen, Local: true, Locations: []lsp.Location{loc}}) {
+		t.Fatal("local preview not applied")
+	}
+	if !a.navRequestPending {
+		t.Fatal("local preview cleared the pending server request")
+	}
+	if got := len(a.References.Items); got != 1 {
+		t.Fatalf("reference items = %d, want the local preview shown", got)
+	}
+
+	if !a.applyReferencesResult(&ReferencesResult{Gen: gen, Locations: []lsp.Location{loc, loc}}) {
+		t.Fatal("server reply not applied")
+	}
+	if a.navRequestPending {
+		t.Fatal("server reply did not clear the pending request")
+	}
+	if got := len(a.References.Items); got != 2 {
+		t.Fatalf("reference items = %d, want the server reply to replace the preview", got)
+	}
+}
+
 // The status bar shows the in-flight definition request from the press
 // until its result lands; a stale (superseded) result neither jumps nor
 // clears the newer request's indicator.

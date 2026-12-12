@@ -239,5 +239,10 @@ func (a *App) ToggleBottomPanel() {
 		a.HideBottomPanel()
 	} else {
 		a.ShowBottomPanel()
+		// Opening the panel lands keyboard focus in its active tab, so
+		// lists there are usable without the mouse.
+		if w := a.BottomPanel.ActiveWidget(); w != nil {
+			a.Root.SetFocus(w)
+		}
 	}
 }

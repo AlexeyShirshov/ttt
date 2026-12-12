@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/eugenioenko/ttt/internal/i18n"
 	"github.com/eugenioenko/ttt/internal/lsp"
+	"github.com/eugenioenko/ttt/internal/search"
 	"github.com/eugenioenko/ttt/internal/symbolindex"
 	"github.com/eugenioenko/ttt/internal/ui"
 	"github.com/eugenioenko/ttt/internal/widgets"
@@ -60,6 +62,18 @@ func (a *App) RequestReferences(path, lang string, line, col int) {
 	col = a.lspColumn(path, line, col)
 	workDir := a.lspWorkDirFor(path, lang)
 	gen, ctx := a.beginNavRequest()
+	// Local preview first: the server's first cold references search can
+	// take minutes building semantic models, while a ripgrep occurrence
+	// scan answers in seconds. The authoritative reply replaces it.
+	if name := identifierAt(a.lspLines(path), lsp.Position{Line: line, Character: col}); name != "" {
+		go func() {
+			locs := a.localReferenceLocations(ctx, name, path)
+			if len(locs) == 0 {
+				return
+			}
+			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Locations: locs, Local: true}))
+		}()
+	}
 	go func() {
 		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
 		if err != nil {
@@ -75,6 +89,61 @@ func (a *App) RequestReferences(path, lang string, line, col int) {
 		}
 		_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Locations: locs}))
 	}()
+}
+
+// localReferenceLocations scans the workspace roots for whole-word
+// occurrences of name in files with the queried file's extension,
+// sorted by path and position and capped. Matches are textual (same-name
+// symbols included); the server reply replaces them when it lands.
+func (a *App) localReferenceLocations(ctx context.Context, name, sourcePath string) []lsp.Location {
+	var roots []string
+	if a.Workspace != nil {
+		roots = a.Workspace.Paths()
+	}
+	if len(roots) == 0 {
+		roots = []string{filepath.Dir(sourcePath)}
+	}
+	opts := search.Options{
+		CaseSensitive: true,
+		UseRegex:      true,
+		Query:         `\b` + name + `\b`,
+	}
+	if ext := filepath.Ext(sourcePath); ext != "" {
+		opts.Include = "*" + ext
+	}
+	found, err := search.FindAllMatches(ctx, opts, roots)
+	if err != nil || len(found) == 0 {
+		return nil
+	}
+	flat := make([]search.Match, 0, len(found))
+	for _, ms := range found {
+		flat = append(flat, ms...)
+	}
+	sort.Slice(flat, func(i, j int) bool {
+		if flat[i].FilePath != flat[j].FilePath {
+			return flat[i].FilePath < flat[j].FilePath
+		}
+		if flat[i].LineNum != flat[j].LineNum {
+			return flat[i].LineNum < flat[j].LineNum
+		}
+		return flat[i].ColStart < flat[j].ColStart
+	})
+	if len(flat) > 10000 {
+		flat = flat[:10000]
+	}
+	locs := make([]lsp.Location, 0, len(flat))
+	for _, m := range flat {
+		start := min(m.ColStart, len(m.LineText))
+		end := min(m.ColEnd, len(m.LineText))
+		locs = append(locs, lsp.Location{
+			URI: FileURI(m.FilePath),
+			Range: lsp.Range{
+				Start: lsp.Position{Line: m.LineNum - 1, Character: lsp.RuneToUTF16(m.LineText, len([]rune(m.LineText[:start])))},
+				End:   lsp.Position{Line: m.LineNum - 1, Character: lsp.RuneToUTF16(m.LineText, len([]rune(m.LineText[:end])))},
+			},
+		})
+	}
+	return locs
 }
 
 // beginNavRequest marks a definition-family or references request in
@@ -137,6 +206,15 @@ func (a *App) cancelNavRequest() {
 // on locations, otherwise say so — an empty or failed reply must not
 // leave the panel's previous contents looking like the answer.
 func (a *App) applyReferencesResult(v *ReferencesResult) bool {
+	if v.Local {
+		// Preview only: the request stays pending (segment keeps
+		// spinning) until the authoritative server reply lands.
+		if v.Gen != a.navRequestGen || len(v.Locations) == 0 {
+			return false
+		}
+		a.ShowReferences(v.Locations)
+		return true
+	}
 	if !a.finishNavRequest(v.Gen) {
 		return false
 	}

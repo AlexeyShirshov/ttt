@@ -48,6 +48,9 @@ type ReferencesResult struct {
 	Locations []lsp.Location
 	Err       error
 	Gen       uint64
+	// Local marks a ripgrep-derived preview shown while the authoritative
+	// server reply is still in flight.
+	Local bool
 }
 
 type RenameResult struct {

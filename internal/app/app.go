@@ -399,7 +399,12 @@ func (a *App) Init(screen *term.TcellScreen, renderer *render.Renderer, lspManag
 		}
 	}
 	a.Problems.OnNavigate = a.navigateToLocation
-	a.References.OnNavigate = a.navigateToLocation
+	a.References.OnNavigate = func(file string, line, col int) {
+		// Jumping from the list settles the search: a still-running
+		// server reply must not reopen/replace the panel afterwards.
+		a.cancelNavRequest()
+		a.navigateToLocation(file, line, col)
+	}
 	a.EditorGroup.Editor.OnChange = func() {
 		path, lang := a.editorPathLang()
 		if a.debugger.run != nil {
