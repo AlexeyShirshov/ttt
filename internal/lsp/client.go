@@ -596,15 +596,27 @@ func (c *Client) HoverContext(ctx context.Context, uri string, line, col int) (*
 }
 
 func (c *Client) Definition(uri string, line, col int) ([]Location, error) {
-	return c.locationRequest("textDocument/definition", uri, line, col)
+	return c.DefinitionContext(context.Background(), uri, line, col)
+}
+
+func (c *Client) DefinitionContext(ctx context.Context, uri string, line, col int) ([]Location, error) {
+	return c.locationRequest(ctx, "textDocument/definition", uri, line, col)
 }
 
 func (c *Client) Implementation(uri string, line, col int) ([]Location, error) {
-	return c.locationRequest("textDocument/implementation", uri, line, col)
+	return c.ImplementationContext(context.Background(), uri, line, col)
+}
+
+func (c *Client) ImplementationContext(ctx context.Context, uri string, line, col int) ([]Location, error) {
+	return c.locationRequest(ctx, "textDocument/implementation", uri, line, col)
 }
 
 func (c *Client) TypeDefinition(uri string, line, col int) ([]Location, error) {
-	return c.locationRequest("textDocument/typeDefinition", uri, line, col)
+	return c.TypeDefinitionContext(context.Background(), uri, line, col)
+}
+
+func (c *Client) TypeDefinitionContext(ctx context.Context, uri string, line, col int) ([]Location, error) {
+	return c.locationRequest(ctx, "textDocument/typeDefinition", uri, line, col)
 }
 
 // locationRequestTimeout bounds definition-family requests. The first one
@@ -615,19 +627,22 @@ var locationRequestTimeout = 60 * time.Second
 // solutionWideRequestTimeout bounds searches that scan every loaded
 // project (implementations of a type, find-all-references). The first
 // such search after a cold load builds semantic models solution-wide
-// and routinely takes minutes — the same scale as workspace/symbol —
-// far beyond point-lookup budgets.
-var solutionWideRequestTimeout = 5 * time.Minute
+// and routinely takes minutes — a cold implementations search on a
+// 51-project solution measured 321s, past a 5m budget — far beyond
+// point-lookup budgets. Once the server is warm the same search
+// answers in well under a second.
+var solutionWideRequestTimeout = 10 * time.Minute
 
-func (c *Client) locationRequest(method, uri string, line, col int) ([]Location, error) {
-	if err := c.awaitProjectInitialization(context.Background()); err != nil {
+func (c *Client) locationRequest(ctx context.Context, method, uri string, line, col int) ([]Location, error) {
+	start := time.Now()
+	if err := c.awaitProjectInitialization(ctx); err != nil {
 		return nil, err
 	}
 	timeout := locationRequestTimeout
 	if method == "textDocument/implementation" {
 		timeout = solutionWideRequestTimeout
 	}
-	result, err := c.callContextTimeout(context.Background(), method, TextDocumentPositionParams{
+	result, err := c.callContextTimeout(ctx, method, TextDocumentPositionParams{
 		TextDocument: TextDocumentIdentifier{URI: uri},
 		Position:     Position{Line: line, Character: col},
 	}, timeout)
@@ -640,8 +655,9 @@ func (c *Client) locationRequest(method, uri string, line, col int) ([]Location,
 		if err2 := json.Unmarshal(result, &single); err2 != nil {
 			return nil, fmt.Errorf("parse %s result: %w", method, err)
 		}
-		return []Location{single}, nil
+		locs = []Location{single}
 	}
+	c.log("info", fmt.Sprintf("%s returned %d locations in %s", method, len(locs), time.Since(start).Round(time.Millisecond)))
 	return locs, nil
 }
 
@@ -740,10 +756,15 @@ func (c *Client) Rename(uri string, line, col int, newName string) (*WorkspaceEd
 }
 
 func (c *Client) References(uri string, line, col int, includeDeclaration bool) ([]Location, error) {
-	if err := c.awaitProjectInitialization(context.Background()); err != nil {
+	return c.ReferencesContext(context.Background(), uri, line, col, includeDeclaration)
+}
+
+func (c *Client) ReferencesContext(ctx context.Context, uri string, line, col int, includeDeclaration bool) ([]Location, error) {
+	start := time.Now()
+	if err := c.awaitProjectInitialization(ctx); err != nil {
 		return nil, err
 	}
-	result, err := c.callContextTimeout(context.Background(), "textDocument/references", ReferenceParams{
+	result, err := c.callContextTimeout(ctx, "textDocument/references", ReferenceParams{
 		TextDocument: TextDocumentIdentifier{URI: uri},
 		Position:     Position{Line: line, Character: col},
 		Context:      ReferenceContext{IncludeDeclaration: includeDeclaration},
@@ -758,6 +779,7 @@ func (c *Client) References(uri string, line, col int, includeDeclaration bool) 
 	if err := json.Unmarshal(result, &locs); err != nil {
 		return nil, fmt.Errorf("parse references result: %w", err)
 	}
+	c.log("info", fmt.Sprintf("textDocument/references returned %d locations in %s", len(locs), time.Since(start).Round(time.Millisecond)))
 	return locs, nil
 }
 
@@ -785,7 +807,7 @@ func (c *Client) SupportsWorkspaceSymbols() bool {
 // is far above the interactive requestTimeout because the first query after
 // a cold Roslyn load can queue behind project loading/indexing for minutes;
 // the caller's context (dialog typing/dismissal) still cancels it promptly.
-var workspaceSymbolRequestTimeout = 5 * time.Minute
+var workspaceSymbolRequestTimeout = 10 * time.Minute
 
 // WorkspaceSymbols searches symbols across the project. A server that did not
 // advertise workspaceSymbolProvider is never asked, as the protocol requires.

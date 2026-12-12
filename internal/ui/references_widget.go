@@ -21,6 +21,8 @@ type ReferencesWidget struct {
 	Items      []ReferenceItem
 	selected   int
 	scrollTop  int
+	viewH      int
+	scrollbar  Scrollbar
 	OnNavigate func(file string, line, col int)
 }
 
@@ -38,6 +40,7 @@ func (r *ReferencesWidget) SetItems(items []ReferenceItem) {
 
 func (r *ReferencesWidget) Render(surface Surface) {
 	w, h := surface.Size()
+	r.viewH = h
 
 	if len(r.Items) == 0 {
 		msg := i18n.Text("references.noReferences")
@@ -50,6 +53,9 @@ func (r *ReferencesWidget) Render(surface Surface) {
 	}
 	if r.selected >= r.scrollTop+h {
 		r.scrollTop = r.selected - h + 1
+	}
+	if maxTop := max(0, len(r.Items)-h); r.scrollTop > maxTop {
+		r.scrollTop = maxTop
 	}
 
 	for y := 0; y < h; y++ {
@@ -81,6 +87,16 @@ func (r *ReferencesWidget) Render(surface Surface) {
 			surface.DrawText(x, y, item.Text, w-1, textStyle)
 		}
 	}
+
+	if len(r.Items) > h {
+		rect := r.GetRect()
+		r.scrollbar.X = rect.X + w - 1
+		r.scrollbar.Y = rect.Y
+		r.scrollbar.Height = h
+		r.scrollbar.TotalItems = len(r.Items)
+		r.scrollbar.TopItem = r.scrollTop
+		r.scrollbar.Render(surface, w-1, 0)
+	}
 }
 
 func (r *ReferencesWidget) HandleEvent(ev tcell.Event) EventResult {
@@ -97,6 +113,18 @@ func (r *ReferencesWidget) HandleEvent(ev tcell.Event) EventResult {
 				r.selected++
 			}
 			return EventConsumed
+		case tcell.KeyPgUp:
+			r.selected = max(0, r.selected-r.pageSize())
+			return EventConsumed
+		case tcell.KeyPgDn:
+			r.selected = min(max(0, len(r.Items)-1), r.selected+r.pageSize())
+			return EventConsumed
+		case tcell.KeyHome:
+			r.selected = 0
+			return EventConsumed
+		case tcell.KeyEnd:
+			r.selected = max(0, len(r.Items)-1)
+			return EventConsumed
 		case tcell.KeyEnter:
 			if r.selected < len(r.Items) && r.OnNavigate != nil {
 				item := r.Items[r.selected]
@@ -105,6 +133,14 @@ func (r *ReferencesWidget) HandleEvent(ev tcell.Event) EventResult {
 			return EventConsumed
 		}
 	case *tcell.EventMouse:
+		if newTop, consumed := r.scrollbar.HandleEvent(ev); consumed {
+			r.scrollTop = newTop
+			r.keepSelectedVisible()
+			return EventConsumed
+		}
+		if r.scrollbar.IsDragging() {
+			return EventConsumed
+		}
 		btn := tev.Buttons()
 		_, my := tev.Position()
 		rect := r.GetRect()
@@ -119,17 +155,39 @@ func (r *ReferencesWidget) HandleEvent(ev tcell.Event) EventResult {
 			return EventConsumed
 		}
 		if btn&tcell.WheelUp != 0 {
-			if r.scrollTop > 0 {
-				r.scrollTop--
+			if r.selected > 0 {
+				r.selected--
 			}
 			return EventConsumed
 		}
 		if btn&tcell.WheelDown != 0 {
-			if r.scrollTop < len(r.Items)-1 {
-				r.scrollTop++
+			if r.selected < len(r.Items)-1 {
+				r.selected++
 			}
 			return EventConsumed
 		}
 	}
 	return EventIgnored
+}
+
+func (r *ReferencesWidget) pageSize() int {
+	if r.viewH > 0 {
+		return r.viewH
+	}
+	return 10
+}
+
+// keepSelectedVisible pulls the selection back into the viewport after
+// the scrollbar moved the top item.
+func (r *ReferencesWidget) keepSelectedVisible() {
+	if r.viewH <= 0 || len(r.Items) == 0 {
+		return
+	}
+	if r.selected < r.scrollTop {
+		r.selected = r.scrollTop
+	}
+	if r.selected >= r.scrollTop+r.viewH {
+		r.selected = r.scrollTop + r.viewH - 1
+	}
+	r.selected = min(max(r.selected, 0), len(r.Items)-1)
 }

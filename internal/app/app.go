@@ -1,8 +1,10 @@
 package app
 
 import (
-	"github.com/eugenioenko/ttt/internal/highlight"
+	"context"
 	"log/slog"
+
+	"github.com/eugenioenko/ttt/internal/highlight"
 	"net/url"
 	"os/exec"
 	"runtime"
@@ -122,6 +124,7 @@ type App struct {
 	navRequestGen       uint64
 	navRequestPending   bool
 	navRequestStartedAt time.Time
+	navCancel           context.CancelFunc
 	// Cached C# workspace anchor for the status segment; recomputed only
 	// when the workspace root set changes.
 	anchorCacheKey      string

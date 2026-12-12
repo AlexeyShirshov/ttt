@@ -1,13 +1,19 @@
 package app
 
 import (
+	"context"
+	"fmt"
 	"log/slog"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/eugenioenko/ttt/internal/i18n"
 	"github.com/eugenioenko/ttt/internal/lsp"
 	"github.com/eugenioenko/ttt/internal/ui"
+	"github.com/eugenioenko/ttt/internal/widgets"
 
 	"github.com/gdamore/tcell/v3"
 )
@@ -49,7 +55,7 @@ func (a *App) RequestReferences(path, lang string, line, col int) {
 	}
 	col = a.lspColumn(path, line, col)
 	workDir := a.lspWorkDirFor(path, lang)
-	gen := a.beginNavRequest()
+	gen, ctx := a.beginNavRequest()
 	go func() {
 		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
 		if err != nil {
@@ -57,7 +63,7 @@ func (a *App) RequestReferences(path, lang string, line, col int) {
 			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Err: err}))
 			return
 		}
-		locs, err := client.References(FileURI(path), line, col, true)
+		locs, err := client.ReferencesContext(ctx, FileURI(path), line, col, true)
 		if err != nil {
 			slog.Error("lsp references", "err", err)
 			_ = a.Screen.PostEvent(tcell.NewEventInterrupt(&ReferencesResult{Gen: gen, Err: err}))
@@ -70,15 +76,22 @@ func (a *App) RequestReferences(path, lang string, line, col int) {
 // beginNavRequest marks a definition-family or references request in
 // flight: the status-bar segment shows it from the press until its
 // result lands instead of leaving a cold server load looking like a
-// hang. It returns the request's generation.
-func (a *App) beginNavRequest() uint64 {
+// hang. A new press cancels the previous request's server work, so a
+// superseded search never keeps the server busy ahead of the current
+// one. It returns the request's generation and context.
+func (a *App) beginNavRequest() (uint64, context.Context) {
+	if a.navCancel != nil {
+		a.navCancel()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	a.navCancel = cancel
 	a.navRequestGen++
 	gen := a.navRequestGen
 	a.navRequestPending = true
 	a.navRequestStartedAt = time.Now()
 	a.syncNavRequestSegment()
 	a.updateActivityTick()
-	return gen
+	return gen, ctx
 }
 
 // finishNavRequest reports whether gen is the current request and, when
@@ -90,6 +103,10 @@ func (a *App) finishNavRequest(gen uint64) bool {
 	}
 	if gen != 0 && a.navRequestPending {
 		a.navRequestPending = false
+		if a.navCancel != nil {
+			a.navCancel()
+			a.navCancel = nil
+		}
 		a.syncNavRequestSegment()
 		a.updateActivityTick()
 	}
@@ -141,6 +158,9 @@ func (a *App) ShowReferences(locs []lsp.Location) {
 	if !a.ContentSplit.ShowBottom {
 		a.ShowBottomPanel()
 	}
+	// Land keyboard focus in the list: arrows/PgUp/PgDn/Home/End walk it,
+	// Enter jumps (and refocuses the editor), Escape returns immediately.
+	a.Root.SetFocus(a.References)
 }
 
 // applyLocationResultEvent applies a definition-family reply: jump on a
@@ -165,13 +185,88 @@ func (a *App) applyLocationResultEvent(v *LocationResult) bool {
 		}
 		return false
 	}
-	// Several implementations: list them (in the references panel) instead
-	// of jumping to whichever the server happened to return first.
+	// Several implementations: offer the list in a popup instead of
+	// jumping to whichever the server happened to return first.
 	if v.Method == "textDocument/implementation" && len(v.Locations) > 1 {
-		a.ShowReferences(v.Locations)
+		a.showImplementationList(v.Locations)
 		return true
 	}
 	return a.applyLocationResult(v.Locations[0])
+}
+
+type implementationTarget struct {
+	path string
+	loc  lsp.Location
+}
+
+// showImplementationList presents every implementation in a popup;
+// choosing one jumps to it through the same validated path as a direct
+// result.
+func (a *App) showImplementationList(locs []lsp.Location) {
+	items, targets := a.implementationItems(locs)
+	if len(items) == 0 {
+		return
+	}
+	a.ShowSelectDialog(i18n.Text("command.goToImplementation"), items, func(id string) {
+		idx, err := strconv.Atoi(id)
+		if err != nil || idx < 0 || idx >= len(targets) {
+			return
+		}
+		a.applyLocationResultAt(targets[idx].path, targets[idx].loc)
+	}, nil)
+}
+
+func (a *App) implementationItems(locs []lsp.Location) ([]widgets.SelectItem, []implementationTarget) {
+	items := make([]widgets.SelectItem, 0, len(locs))
+	targets := make([]implementationTarget, 0, len(locs))
+	documents := make(map[string][]string)
+	for _, loc := range locs {
+		if len(targets) >= maxWorkspaceSymbolPickerEntries {
+			break
+		}
+		path, ok := lsp.FilePathFromURI(loc.URI)
+		if !ok {
+			continue
+		}
+		lines, seen := documents[path]
+		if !seen {
+			lines = a.lspLines(path)
+			documents[path] = lines
+		}
+		name := identifierAt(lines, loc.Range.Start)
+		if name == "" {
+			name = filepath.Base(path)
+		}
+		label := fmt.Sprintf("%s — %s:%d", name, a.workspaceSymbolPath(path), loc.Range.Start.Line+1)
+		label = lsp.SanitizeLSPText(label, maxWorkspaceSymbolLabelRunes)
+		items = append(items, widgets.SelectItem{ID: strconv.Itoa(len(targets)), Label: label})
+		targets = append(targets, implementationTarget{path: path, loc: loc})
+	}
+	return items, targets
+}
+
+// identifierAt extracts the identifier token around a UTF-16 position.
+func identifierAt(lines []string, pos lsp.Position) string {
+	if pos.Line < 0 || pos.Line >= len(lines) {
+		return ""
+	}
+	runes := []rune(lines[pos.Line])
+	col := lsp.UTF16ToRune(lines[pos.Line], pos.Character)
+	if col < 0 || col > len(runes) {
+		return ""
+	}
+	isIdent := func(r rune) bool {
+		return r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r)
+	}
+	start := col
+	for start > 0 && isIdent(runes[start-1]) {
+		start--
+	}
+	end := col
+	for end < len(runes) && isIdent(runes[end]) {
+		end++
+	}
+	return string(runes[start:end])
 }
 
 // applyLocationResult jumps to the first location of a completed
@@ -222,7 +317,7 @@ func (a *App) requestLocation(method, path, lang string, line, col int) {
 	}
 	col = a.lspColumn(path, line, col)
 	workDir := a.lspWorkDirFor(path, lang)
-	gen := a.beginNavRequest()
+	gen, ctx := a.beginNavRequest()
 	go func() {
 		client, err := a.LspManager.ClientForLanguage(serverKey, workDir)
 		if err != nil {
@@ -234,11 +329,11 @@ func (a *App) requestLocation(method, path, lang string, line, col int) {
 		var reqErr error
 		switch method {
 		case "textDocument/definition":
-			locs, reqErr = client.Definition(FileURI(path), line, col)
+			locs, reqErr = client.DefinitionContext(ctx, FileURI(path), line, col)
 		case "textDocument/implementation":
-			locs, reqErr = client.Implementation(FileURI(path), line, col)
+			locs, reqErr = client.ImplementationContext(ctx, FileURI(path), line, col)
 		case "textDocument/typeDefinition":
-			locs, reqErr = client.TypeDefinition(FileURI(path), line, col)
+			locs, reqErr = client.TypeDefinitionContext(ctx, FileURI(path), line, col)
 		}
 		if reqErr != nil {
 			slog.Error("lsp "+method, "err", reqErr)
