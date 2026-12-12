@@ -9,6 +9,7 @@ import (
 
 	"github.com/eugenioenko/ttt/internal/command"
 	"github.com/eugenioenko/ttt/internal/i18n"
+	"github.com/eugenioenko/ttt/internal/icons"
 	"github.com/eugenioenko/ttt/internal/term"
 	"github.com/eugenioenko/ttt/internal/textwidth"
 	"github.com/eugenioenko/ttt/internal/widgets"
@@ -44,6 +45,7 @@ type PaletteItem struct {
 	Detail      string
 	ID          string
 	Description string
+	Icon        icons.Name
 	kind        paletteItemKind
 	topicID     string
 	searchText  []string
@@ -214,11 +216,21 @@ func calculatePaletteWidth(screenWidth int) int {
 
 func (p *SelectDialogWidget) calculateLayout(sw, sh int) selectDialogLayout {
 	boxW := calculatePaletteWidth(sw)
+	if p.mode == paletteSymbolMode {
+		// Symbol rows carry long paths like the implementations popup;
+		// give them its size (90 wide, taller list) instead of the
+		// narrower command-palette box.
+		boxW = min(90, max(sw-4, 1))
+		boxW = max(boxW, min(paletteMinWidth, max(sw-4, 1)))
+	}
 	var boxH int
 	if p.mode == paletteGoToLineMode {
 		boxH = 3
 	} else {
 		maxItems := 10
+		if p.mode == paletteSymbolMode {
+			maxItems = 18
+		}
 		chromeRows := 4
 		if p.mode == paletteHelpMode {
 			// Help reserves one divider and one detail row beneath the list.
@@ -451,6 +463,10 @@ func (p *SelectDialogWidget) renderItemRow(surface Surface, y, contentRight int,
 		labelX = drawFileIcon(surface, labelX, y, contentRight-1, fileIconRender{
 			mode: p.Icons, path: item.ID, bgStyle: style, selected: selected,
 		})
+	}
+	if p.mode == paletteSymbolMode && item.Icon != "" {
+		surface.SetCell(labelX, y, term.Cell{Ch: icons.Rune(item.Icon), Style: style})
+		labelX += 2
 	}
 	labelTruncated := textwidth.String(item.Label) > contentRight-1-labelX
 	labelEnd := surface.DrawText(labelX, y, item.Label, contentRight-1, style)

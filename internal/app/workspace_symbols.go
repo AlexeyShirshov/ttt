@@ -16,6 +16,7 @@ import (
 	"github.com/eugenioenko/ttt/internal/asynctask"
 	"github.com/eugenioenko/ttt/internal/config"
 	"github.com/eugenioenko/ttt/internal/i18n"
+	"github.com/eugenioenko/ttt/internal/icons"
 	"github.com/eugenioenko/ttt/internal/lsp"
 	"github.com/eugenioenko/ttt/internal/search"
 	"github.com/eugenioenko/ttt/internal/symbolindex"
@@ -592,6 +593,32 @@ func declarationNameAt(lineText, query string) (string, lsp.SymbolKind, int, boo
 	return "", 0, 0, false
 }
 
+// symbolKindIcon maps an LSP symbol kind to the row icon shown in the
+// goto-symbol list. Structs share the class diamond (no distinct
+// single-width glyph exists for them); enums use the generic symbol.
+func symbolKindIcon(kind lsp.SymbolKind) icons.Name {
+	switch kind {
+	case lsp.SKClass, lsp.SKStruct:
+		return icons.Class
+	case lsp.SKInterface:
+		return icons.Interface
+	case lsp.SKMethod, lsp.SKFunction, lsp.SKConstructor:
+		return icons.Function
+	case lsp.SKProperty, lsp.SKField, lsp.SKEnumMember, lsp.SKEvent:
+		return icons.Field
+	case lsp.SKVariable:
+		return icons.Variable
+	case lsp.SKConstant:
+		return icons.Constant
+	case lsp.SKModule, lsp.SKPackage, lsp.SKNamespace:
+		return icons.Module
+	case lsp.SKString:
+		return icons.String
+	default:
+		return icons.Symbol
+	}
+}
+
 func workspaceSymbolsFromRecords(records []symbolindex.Record) []lsp.WorkspaceSymbol {
 	out := make([]lsp.WorkspaceSymbol, len(records))
 	for i, rec := range records {
@@ -730,7 +757,7 @@ func (a *App) workspaceSymbolPaletteItemsFromShown(shown []lsp.WorkspaceSymbol) 
 	for i, sym := range shown {
 		detail := fmt.Sprintf("%s:%d", a.workspaceSymbolDetail(sym), sym.Location.Range.Start.Line+1)
 		detail = lsp.SanitizeLSPText(detail, maxWorkspaceSymbolLabelRunes)
-		items = append(items, ui.PaletteItem{ID: strconv.Itoa(i), Label: sym.Name, Detail: detail})
+		items = append(items, ui.PaletteItem{ID: strconv.Itoa(i), Label: sym.Name, Detail: detail, Icon: symbolKindIcon(sym.Kind)})
 	}
 	return items
 }
