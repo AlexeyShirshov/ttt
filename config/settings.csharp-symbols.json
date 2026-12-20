@@ -1,0 +1,16 @@
+{
+  "lsp": {
+    "servers": {
+      "roslyn": {
+        "command": ["roslyn-language-server", "--stdio"],
+        "languages": {".cs": "csharp"},
+        "order": 0
+      },
+      "fastnav": {
+        "command": ["fastnav"],
+        "languages": {".cs": "csharp"},
+        "order": 1
+      }
+    }
+  }
+}

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 )
 
@@ -19,6 +20,7 @@ type Options struct {
 	Include       string
 	Exclude       string
 	Query         string
+	MaxFileBytes  int // Zero leaves the file size unrestricted.
 }
 
 // Match is one ripgrep match.
@@ -77,6 +79,9 @@ func BaseArgs(opts Options, capped bool) []string {
 	}
 	if !opts.UseRegex {
 		args = append(args, "--fixed-strings")
+	}
+	if opts.MaxFileBytes > 0 {
+		args = append(args, "--max-filesize", strconv.Itoa(opts.MaxFileBytes))
 	}
 	for _, g := range splitGlobs(opts.Include) {
 		args = append(args, "--glob", g)
