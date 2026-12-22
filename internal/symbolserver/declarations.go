@@ -1,4 +1,4 @@
-package main
+package symbolserver
 
 import (
 	"context"
@@ -18,14 +18,6 @@ func (s *server) ripgrepDeclarationSymbols(ctx context.Context, query string, li
 		return nil, nil
 	}
 	pattern := `(?i)\b(class|interface|struct|record|enum)\s+\w*` + regexp.QuoteMeta(q)
-	roots := make([]string, 0, len(s.roots))
-	for _, root := range s.roots {
-		// Ripgrep's size filter doesn't apply to files passed as explicit paths.
-		if info, err := os.Stat(root); err == nil && info.Mode().IsRegular() && info.Size() > symbolindex.MaxSourceBytes {
-			continue
-		}
-		roots = append(roots, root)
-	}
 	found, err := search.FindAllMatches(ctx, search.Options{
 		CaseSensitive: false,
 		UseRegex:      true,
@@ -33,27 +25,12 @@ func (s *server) ripgrepDeclarationSymbols(ctx context.Context, query string, li
 		Exclude:       "**/bin/**,**/obj/**,**/node_modules/**,**/.pdca/**",
 		Query:         pattern,
 		MaxFileBytes:  symbolindex.MaxSourceBytes,
-	}, roots)
+	}, s.searchRoots())
 	if err != nil || len(found) == 0 {
 		return nil, err
 	}
-	flat := make([]search.Match, 0, len(found))
-	for path, ms := range found {
-		if _, open := s.open[path]; !open && strings.HasSuffix(strings.ToLower(path), ".cs") {
-			flat = append(flat, ms...)
-		}
-	}
-	sort.Slice(flat, func(i, j int) bool {
-		if flat[i].FilePath != flat[j].FilePath {
-			return flat[i].FilePath < flat[j].FilePath
-		}
-		if flat[i].LineNum != flat[j].LineNum {
-			return flat[i].LineNum < flat[j].LineNum
-		}
-		return flat[i].ColStart < flat[j].ColStart
-	})
-	var results []symbol
-	for _, m := range flat {
+	results := make([]symbol, 0)
+	for _, m := range sortedMatches(found, s.open) {
 		if len(results) >= limit {
 			break
 		}
@@ -77,6 +54,37 @@ func (s *server) ripgrepDeclarationSymbols(ctx context.Context, query string, li
 		}
 	}
 	return results, nil
+}
+
+func (s *server) searchRoots() []string {
+	roots := make([]string, 0, len(s.roots))
+	for _, root := range s.roots {
+		// Ripgrep's size filter doesn't apply to files passed as explicit paths.
+		if info, err := os.Stat(root); err == nil && info.Mode().IsRegular() && info.Size() > symbolindex.MaxSourceBytes {
+			continue
+		}
+		roots = append(roots, root)
+	}
+	return roots
+}
+
+func sortedMatches(found map[string][]search.Match, ignored map[string]overlay) []search.Match {
+	flat := make([]search.Match, 0, len(found))
+	for path, ms := range found {
+		if _, open := ignored[path]; !open && strings.HasSuffix(strings.ToLower(path), ".cs") {
+			flat = append(flat, ms...)
+		}
+	}
+	sort.Slice(flat, func(i, j int) bool {
+		if flat[i].FilePath != flat[j].FilePath {
+			return flat[i].FilePath < flat[j].FilePath
+		}
+		if flat[i].LineNum != flat[j].LineNum {
+			return flat[i].LineNum < flat[j].LineNum
+		}
+		return flat[i].ColStart < flat[j].ColStart
+	})
+	return flat
 }
 
 func declarationNameAt(lineText, query string) (string, lsp.SymbolKind, int, bool) {

@@ -7,7 +7,7 @@
         "order": 0
       },
       "fastnav": {
-        "command": ["fastnav"],
+        "command": ["ttt-symbols"],
         "languages": {".cs": "csharp"},
         "order": 1
       }

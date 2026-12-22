@@ -1,9 +1,10 @@
-package main
+package symbolserver
 
 import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -11,7 +12,15 @@ import (
 	"github.com/eugenioenko/ttt/internal/lsp"
 )
 
+func requireRipgrep(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("rg"); err != nil {
+		t.Skip("ripgrep not installed")
+	}
+}
+
 func TestWorkspaceSymbolDocumentLifecycle(t *testing.T) {
+	requireRipgrep(t)
 	root := t.TempDir()
 	path := filepath.Join(root, "Alias Source.cs")
 	const disk = "class DiskAlias {}"
@@ -47,7 +56,7 @@ func TestWorkspaceSymbolDocumentLifecycle(t *testing.T) {
 	query("closed")
 	send("stop", "shutdown", nil)
 	send("", "exit", nil)
-	if err := serve(&in, &out); err != nil {
+	if err := Serve(&in, &out, ""); err != nil {
 		t.Fatal(err)
 	}
 	replies := jsonrpc.NewCodec(&out, nil)

@@ -17,6 +17,7 @@ import (
 type Options struct {
 	CaseSensitive bool
 	UseRegex      bool
+	Multiline     bool
 	Include       string
 	Exclude       string
 	Query         string
@@ -79,6 +80,9 @@ func BaseArgs(opts Options, capped bool) []string {
 	}
 	if !opts.UseRegex {
 		args = append(args, "--fixed-strings")
+	}
+	if opts.Multiline {
+		args = append(args, "--multiline")
 	}
 	if opts.MaxFileBytes > 0 {
 		args = append(args, "--max-filesize", strconv.Itoa(opts.MaxFileBytes))
